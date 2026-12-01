@@ -293,6 +293,212 @@ class AccountManagementTest(unittest.TestCase):
         static_models = [m for acc in json.loads(embedded_json)["accounts"] for m in acc.get("models", [])]
         self.assertFalse(any(m.get("pool_id") == "argon" for m in static_models))
 
+    def test_partial_summary_falls_back_to_fetch_available_models_with_weekly_percent(self):
+        from datetime import datetime, timedelta, timezone
+
+        reset_iso = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat().replace("+00:00", "Z")
+        summary_only_claude = {
+            "groups": [
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [{"displayName": "Five Hour Limit Remaining", "remainingFraction": 1.0}],
+                }
+            ]
+        }
+        available_models = {
+            "models": {
+                "gemini-3-argon": {"quotaInfo": {"remainingFraction": 0.99, "resetTime": reset_iso}},
+                "gemini-3.1-pro": {"quotaInfo": {"remainingFraction": 0.13724574, "resetTime": reset_iso}},
+                "claude-sonnet": {"quotaInfo": {"remainingFraction": 0.5}},
+            }
+        }
+
+        with patch.object(check_quota, "refresh_access_token", return_value=("tok", None, None)), \
+             patch.object(check_quota, "query_quota_summary", return_value=summary_only_claude), \
+             patch.object(check_quota, "query_quota", return_value=available_models):
+            fetched = check_quota.fetch_account_quota({"email": SECOND, "refresh_token": "fixture-two"})
+
+        self.assertEqual(fetched["status"], "ok")
+        self.assertEqual([m["pool_id"] for m in fetched["models"]], ["gemini", "claude"])
+        gemini = fetched["models"][0]
+        self.assertFalse(gemini["has_5h"])
+        self.assertTrue(gemini["has_weekly"])
+        self.assertEqual(gemini["weekly_percentage"], 14)
+        self.assertAlmostEqual(gemini["weekly_fraction"], 0.13724574, places=6)
+        self.assertEqual(gemini["weekly_reset_iso"], reset_iso)
+
+        output_buf = io.StringIO()
+        with patch.object(
+            check_quota,
+            "fetch_account_quota",
+            side_effect=lambda row: quota(FIRST) if row["email"] == FIRST else fetched,
+        ), contextlib.redirect_stdout(output_buf):
+            quota_bar.main()
+        output = output_buf.getvalue()
+        self.assertIn(SECOND, output)
+        self.assertIn("7дн:", output)
+        self.assertIn("14%", output)
+
+    def test_merge_preserves_valid_cached_weekly_quota_without_clamping_to_5h(self):
+        from datetime import datetime, timedelta, timezone
+
+        future_reset = (datetime.now(timezone.utc) + timedelta(days=5, hours=3)).isoformat().replace("+00:00", "Z")
+        previous = {
+            "email": SECOND,
+            "status": "ok",
+            "models": [{
+                "name": "Gemini",
+                "pool_id": "gemini",
+                "has_5h": True,
+                "has_weekly": True,
+                "fraction": 0.99,
+                "percentage": 99,
+                "reset": "4ч 50м",
+                "weekly_fraction": 0.9448652,
+                "weekly_percentage": 94,
+                "weekly_reset": "5д 3ч",
+                "weekly_reset_iso": future_reset,
+                "icon": "✨",
+            }],
+        }
+        fresh = {
+            "email": SECOND,
+            "status": "ok",
+            "models": [{
+                "name": "Gemini",
+                "pool_id": "gemini",
+                "has_5h": True,
+                "has_weekly": False,
+                "fraction": 0.77946067,
+                "percentage": 78,
+                "reset": "3ч 47м",
+                "weekly_fraction": 1.0,
+                "weekly_percentage": 100,
+                "weekly_reset": "готов",
+                "weekly_reset_iso": None,
+                "icon": "✨",
+            }],
+        }
+
+        merged = check_quota.merge_quota_results([fresh], [previous])
+        gemini = merged[0]["models"][0]
+        self.assertTrue(gemini["has_weekly"])
+        self.assertTrue(gemini["weekly_cached"])
+        self.assertEqual(gemini["weekly_percentage"], 94)
+        self.assertAlmostEqual(gemini["weekly_fraction"], 0.9448652, places=6)
+        self.assertEqual(gemini["weekly_reset_iso"], future_reset)
+        self.assertNotEqual(gemini["weekly_reset"], "готов")
+
+        output_buf = io.StringIO()
+        with patch.object(
+            check_quota,
+            "fetch_account_quota",
+            side_effect=lambda row: quota(FIRST) if row["email"] == FIRST else fresh,
+        ), contextlib.redirect_stdout(output_buf):
+            self.cache.write_text(json.dumps([quota(FIRST), previous]))
+            quota_bar.main()
+        output = output_buf.getvalue()
+        self.assertIn("94%", output)
+        self.assertIn("(кэш ·", output)
+
+    def test_merge_does_not_preserve_expired_weekly_and_renders_honest_nodata(self):
+        from datetime import datetime, timedelta, timezone
+
+        expired_iso = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        previous = {
+            "email": SECOND,
+            "status": "ok",
+            "models": [{
+                "name": "Gemini",
+                "pool_id": "gemini",
+                "has_5h": True,
+                "has_weekly": True,
+                "fraction": 0.5,
+                "percentage": 50,
+                "reset": "готов",
+                "weekly_fraction": 0.14,
+                "weekly_percentage": 14,
+                "weekly_reset": "готов",
+                "weekly_reset_iso": expired_iso,
+                "weekly_cached": True,
+                "icon": "✨",
+            }],
+        }
+        fresh_no_weekly = {
+            "email": SECOND,
+            "status": "ok",
+            "models": [{
+                "name": "Gemini",
+                "pool_id": "gemini",
+                "has_5h": True,
+                "has_weekly": False,
+                "fraction": 0.91,
+                "percentage": 91,
+                "reset": "1ч 24м",
+                "weekly_fraction": 1.0,
+                "weekly_percentage": 100,
+                "weekly_reset": "готов",
+                "weekly_reset_iso": None,
+                "icon": "✨",
+            }],
+        }
+
+        merged = check_quota.merge_quota_results([fresh_no_weekly], [previous])
+        gemini = merged[0]["models"][0]
+        self.assertFalse(gemini["has_weekly"])
+        self.assertFalse(gemini.get("weekly_cached", False))
+
+        output_buf = io.StringIO()
+        with patch.object(
+            check_quota,
+            "fetch_account_quota",
+            side_effect=lambda row: quota(FIRST) if row["email"] == FIRST else fresh_no_weekly,
+        ), contextlib.redirect_stdout(output_buf):
+            quota_bar.main()
+        output = output_buf.getvalue()
+        self.assertIn("нет данных", output)
+        second_block = output.split(SECOND, 1)[1].split("---", 1)[0]
+        self.assertNotIn("100%  (готов)", second_block)
+
+        cli_buf = io.StringIO()
+        with contextlib.redirect_stdout(cli_buf):
+            check_quota.parse_and_display_quota(SECOND, merged[0])
+        self.assertIn("нет данных", cli_buf.getvalue())
+
+        # Hot TTL cache hit via account_view must recalculate expired weekly_cached entries
+        hot_view = check_quota.account_view([previous], [
+            {"email": FIRST, "refresh_token": "fixture-one"},
+            {"email": SECOND, "refresh_token": "fixture-two"},
+        ])
+        hot_gemini = next(acc for acc in hot_view if acc["email"] == SECOND)["models"][0]
+        self.assertEqual(hot_gemini["weekly_percentage"], 100)
+        self.assertEqual(hot_gemini["weekly_reset"], "готов")
+        self.assertFalse(hot_gemini.get("weekly_cached", False))
+
+    def test_snapshot_active_account_cache_saves_local_ls_before_switch(self):
+        from datetime import datetime, timedelta, timezone
+
+        future_5h = (datetime.now(timezone.utc) + timedelta(hours=3, minutes=47)).isoformat().replace("+00:00", "Z")
+        future_7d = (datetime.now(timezone.utc) + timedelta(days=6, hours=22)).isoformat().replace("+00:00", "Z")
+        ls_groups = [{
+            "displayName": "Gemini Models",
+            "buckets": [
+                {"bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining", "remainingFraction": 0.78, "resetTime": future_5h},
+                {"bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining", "remainingFraction": 0.94, "resetTime": future_7d},
+            ],
+        }]
+        self.active.return_value = FIRST
+        with patch.object(check_quota, "query_local_quota_summary", return_value=ls_groups):
+            check_quota.snapshot_active_account_cache()
+
+        saved = {row["email"]: row for row in check_quota.read_quota_cache()}
+        self.assertEqual(saved[FIRST]["models"][0]["percentage"], 78)
+        self.assertEqual(saved[FIRST]["models"][0]["weekly_percentage"], 94)
+        self.assertEqual(saved[SECOND]["models"][0]["percentage"], 79)
+
+        with patch.object(check_quota, "query_local_quota_summary", side_effect=RuntimeError("LS busy")):
+            check_quota.snapshot_active_account_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

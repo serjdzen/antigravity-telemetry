@@ -2,7 +2,7 @@
 
 Supervises desktop IDE lifecycle using LaunchServices AppleScript Bundle ID `com.google.antigravity`
 (bypassing macOS SIP / sandbox restrictions on `ps` and `pgrep`), and guards against corrupting
-active agent code generation using BSD `lsof` TCP 443 socket inspection.
+active agent code generation by inspecting recent conversation transcript writes.
 
 Includes full mock supervisor for simulation / dry-run testing (Requirement R3).
 Zero external dependencies (pure Python standard library).
@@ -20,6 +20,8 @@ from typing import Optional, Tuple
 ANTIGRAVITY_BUNDLE_ID = "com.google.antigravity"
 ANTIGRAVITY_APP_PATH = Path("/Applications/Antigravity 2.app")
 DEFAULT_DAEMON_DIR = Path.home() / ".gemini" / "antigravity" / "daemon"
+DEFAULT_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
+ACTIVE_STREAMING_RECENCY_SEC = 3.0
 
 
 class ProcessSupervisorError(Exception):
@@ -262,51 +264,47 @@ def relaunch_antigravity(
 
 
 # ==============================================================================
-# Active Streaming Socket Guard (BSD lsof)
+# Active Streaming Guard (Conversation Transcript Recency)
 # ==============================================================================
 
-def is_streaming_active(timeout_sec: float = 2.0, dry_run: bool = False) -> bool:
-    """Inspects active established TCP:443 sockets to Google Cloud Code PA.
+def is_streaming_active(
+    timeout_sec: float = 2.0,
+    dry_run: bool = False,
+    brain_dir: Optional[Path] = None,
+    recency_sec: float = ACTIVE_STREAMING_RECENCY_SEC,
+) -> bool:
+    """Checks whether an Antigravity agent turn is actively streaming/writing.
 
-    Uses BSD lsof command:
-    `lsof -a -c agy -c Antigravity -iTCP:443 -sTCP:ESTABLISHED`
-
-    Returns True if active prompt streaming/code generation is in progress, False if idle.
+    Note: Electron / `agy` processes maintain persistent ESTABLISHED TCP:443
+    keep-alive sockets even while completely idle, so inspecting `lsof` sockets
+    causes false positives. Instead, we check if any conversation's
+    `transcript.jsonl` under `brain_dir` was modified within `recency_sec`.
     """
     if is_mock_process_enabled(dry_run):
         return _MOCK_STATE.streaming_active
 
-    cmd = [
-        "lsof",
-        "-a",
-        "-c",
-        "agy",
-        "-c",
-        "Antigravity",
-        "-iTCP:443",
-        "-sTCP:ESTABLISHED",
-    ]
+    target_brain_dir = brain_dir if brain_dir is not None else DEFAULT_BRAIN_DIR
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    cutoff = time.time() - max(0.0, recency_sec)
 
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout_sec,
-        )
-        # lsof exits with code 0 if matching sockets are found, code 1 if none found
-        if proc.returncode == 0:
-            lines = [line.strip() for line in proc.stdout.strip().splitlines() if line.strip()]
-            # First line is usually header: COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
-            # Active connections are lines containing ESTABLISHED
-            socket_lines = [l for l in lines if "ESTABLISHED" in l]
-            return len(socket_lines) > 0
+        if not target_brain_dir.is_dir():
+            return False
+        with os.scandir(target_brain_dir) as entries:
+            for entry in entries:
+                if time.monotonic() > deadline:
+                    return False
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                transcript_path = Path(entry.path) / ".system_generated" / "logs" / "transcript.jsonl"
+                try:
+                    stat_res = transcript_path.stat()
+                except OSError:
+                    continue
+                if stat_res.st_mtime >= cutoff:
+                    return True
         return False
-    except subprocess.TimeoutExpired:
-        return False
-    except FileNotFoundError:
-        # lsof not found in environment
+    except OSError:
         return False
     except Exception:
         return False
@@ -315,6 +313,36 @@ def is_streaming_active(timeout_sec: float = 2.0, dry_run: bool = False) -> bool
 # ==============================================================================
 # Native macOS UI Integration (Dialog & Notifications)
 # ==============================================================================
+
+def _display_mac_confirm_dialog(
+    title: str,
+    body_text: str,
+    confirm_label: str = "Переключить",
+    cancel_label: str = "Отмена",
+    timeout_sec: float = 30.0,
+    dry_run: bool = False,
+) -> bool:
+    """Displays a native modal confirmation dialog via AppleScript."""
+    if is_mock_process_enabled(dry_run):
+        return _MOCK_STATE.dialog_confirmed
+
+    safe_title = title.replace('\\', '\\\\').replace('"', '\\"')
+    safe_body = body_text.replace('\\', '\\\\').replace('"', '\\"')
+    safe_confirm = confirm_label.replace('\\', '\\\\').replace('"', '\\"')
+    safe_cancel = cancel_label.replace('\\', '\\\\').replace('"', '\\"')
+
+    script = (
+        f'display dialog "{safe_body}" '
+        f'with title "{safe_title}" '
+        f'buttons {{"{safe_cancel}", "{safe_confirm}"}} '
+        f'default button "{safe_confirm}" '
+        f'cancel button "{safe_cancel}"'
+    )
+
+    code, out, _ = run_applescript(script, timeout_sec=timeout_sec)
+    # AppleScript returns "button returned:<confirm_label>" on success
+    return code == 0 and f"button returned:{confirm_label}" in out
+
 
 def show_mac_confirmation_dialog(
     email: str,
@@ -329,29 +357,37 @@ def show_mac_confirmation_dialog(
 
     Returns True if user confirmed, False if user canceled or pressed Esc.
     """
-    if is_mock_process_enabled(dry_run):
-        return _MOCK_STATE.dialog_confirmed
-
     body_text = f"Переключить Antigravity на:\n{email}?"
     if quota_summary:
         body_text += f"\n\nТекущие лимиты профиля:\n{quota_summary}"
     body_text += "\n\nAntigravity будет безопасно перезапущен."
 
-    # Escape quotes for AppleScript string literal
-    safe_body = body_text.replace('\\', '\\\\').replace('"', '\\"')
-
-    script = (
-        f'display dialog "{safe_body}" '
-        f'with title "Переключение аккаунта" '
-        f'buttons {{"Отмена", "Переключить"}} '
-        f'default button "Переключить" '
-        f'cancel button "Отмена"'
+    return _display_mac_confirm_dialog(
+        title="Переключение аккаунта",
+        body_text=body_text,
+        timeout_sec=timeout_sec,
+        dry_run=dry_run,
     )
 
-    code, out, _ = run_applescript(script, timeout_sec=timeout_sec)
-    # AppleScript returns "button returned:Переключить" on success
-    # If user clicks "Отмена" or presses Esc, code is non-zero (exit code 1, user canceled)
-    return code == 0 and "button returned:Переключить" in out
+
+def show_mac_streaming_override_dialog(
+    email: str,
+    timeout_sec: float = 30.0,
+    dry_run: bool = False,
+) -> bool:
+    """Asks the user whether to force-switch when active agent streaming is detected."""
+    body_text = (
+        f"Обнаружена активная генерация в Antigravity.\n\n"
+        f"Переключить на {email} принудительно?"
+    )
+    return _display_mac_confirm_dialog(
+        title="Активная генерация",
+        body_text=body_text,
+        confirm_label="Переключить",
+        cancel_label="Отмена",
+        timeout_sec=timeout_sec,
+        dry_run=dry_run,
+    )
 
 
 def send_mac_notification(

@@ -567,6 +567,65 @@ class TestTier1FeaturesInIsolation(BaseIsolatedTestCase):
                     interactive=True,
                     test_root=self.test_root,
                 )
+
+            with patch("sys.argv", ["check_quota.py", "--switch-interactive", "target@example.com"]), \
+                 patch("account_switcher.switch_account") as mock_switch, \
+                 patch("account_switcher.show_mac_streaming_override_dialog", return_value=True) as mock_override:
+                blocked_res = SwitchResult(
+                    success=False,
+                    email="target@example.com",
+                    message="Active code generation detected",
+                    dry_run=False,
+                    phase_reached="sockets",
+                    error="streaming_active",
+                )
+                ok_res = SwitchResult(
+                    success=True,
+                    email="target@example.com",
+                    message="Switched forcefully",
+                    dry_run=False,
+                    phase_reached="completed",
+                )
+                mock_switch.side_effect = [blocked_res, ok_res]
+                with self.assertRaises(SystemExit) as cm:
+                    check_quota.main()
+                self.assertEqual(cm.exception.code, 0)
+                mock_override.assert_called_once_with("target@example.com", dry_run=False)
+                self.assertEqual(mock_switch.call_count, 2)
+                self.assertTrue(mock_switch.call_args_list[1].kwargs["force"])
+                self.assertFalse(mock_switch.call_args_list[1].kwargs["interactive"])
+
+            with patch("sys.argv", ["check_quota.py", "--switch-interactive", "target@example.com"]), \
+                 patch("account_switcher.switch_account") as mock_switch, \
+                 patch("account_switcher.send_mac_notification") as mock_notify:
+                mock_switch.return_value = SwitchResult(
+                    success=False,
+                    email="target@example.com",
+                    message="Keychain error",
+                    dry_run=False,
+                    phase_reached="storage",
+                    error="keychain_error",
+                )
+                with self.assertRaises(SystemExit) as cm:
+                    check_quota.main()
+                self.assertEqual(cm.exception.code, 1)
+                mock_notify.assert_called_once()
+
+            with patch("sys.argv", ["check_quota.py", "--switch-interactive", "target@example.com"]), \
+                 patch("account_switcher.switch_account") as mock_switch, \
+                 patch("account_switcher.send_mac_notification") as mock_notify:
+                mock_switch.return_value = SwitchResult(
+                    success=False,
+                    email="target@example.com",
+                    message="Cancelled",
+                    dry_run=False,
+                    phase_reached="preflight",
+                    error="user_cancelled",
+                )
+                with self.assertRaises(SystemExit) as cm:
+                    check_quota.main()
+                self.assertEqual(cm.exception.code, 1)
+                mock_notify.assert_not_called()
         finally:
             if sys_path_added:
                 sys.path.remove(quota_dir)

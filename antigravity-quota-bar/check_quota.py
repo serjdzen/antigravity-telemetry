@@ -217,7 +217,9 @@ def account_view(rows, accounts):
             **preferences,
         }
         if "models" in item:
-            item["models"] = _filter_active_models(item["models"])
+            item["models"] = [
+                recalculate_cached_model(m) for m in _filter_active_models(item["models"])
+            ]
         dt = _parse_mru_datetime(account.get("last_used_at"))
         mru_key = -int((dt - _EPOCH).total_seconds() * 1_000_000) if dt is not None else 0
         ranked.append(((0 if item["is_active"] else 1, 0 if dt is not None else 1, mru_key, idx), item))
@@ -653,6 +655,7 @@ def recalculate_cached_model(model_dict):
         if m["weekly_reset"] == "готов":
             m["weekly_percentage"] = 100
             m["weekly_fraction"] = 1.0
+            m["weekly_cached"] = False
 
     return m
 
@@ -703,75 +706,102 @@ def fetch_account_quota(acc):
         if groups:
             acc_data["models"] = parse_quota_groups(groups)
 
-    # 2. Fallback to fetchAvailableModels if summary returned nothing
-    if not acc_data["models"]:
+    has_gemini = any(m.get("pool_id") == "gemini" for m in acc_data["models"])
+    has_claude = any(m.get("pool_id") == "claude" for m in acc_data["models"])
+
+    # 3. Fallback to fetchAvailableModels if summary missed Gemini or Claude pools
+    if not has_gemini or not has_claude:
         quota_data = query_quota(access_token)
         if not quota_data or "models" not in quota_data:
-            acc_data["status"] = "error"
-            acc_data["error"] = "Пустой ответ от Google Quota API"
-            acc_data["error_type"] = "network_error"
+            if not acc_data["models"]:
+                acc_data["status"] = "error"
+                acc_data["error"] = "Пустой ответ от Google Quota API"
+                acc_data["error_type"] = "network_error"
             return acc_data
 
         models = quota_data.get("models", {})
 
         # Gemini
-        gemini_item = None
-        for m_id, m_data in models.items():
-            if "gemini" in m_id.lower() and "image" not in m_id.lower():
-                gemini_item = m_data
-                break
-        if gemini_item:
-            qinfo = gemini_item.get("quotaInfo", {})
-            frac = qinfo.get("remainingFraction", 1.0)
-            reset_ts = qinfo.get("resetTime")
+        if not has_gemini:
+            gemini_item = None
+            for m_id, m_data in models.items():
+                m_low = m_id.lower()
+                if "gemini" in m_low and "image" not in m_low and "argon" not in m_low:
+                    gemini_item = m_data
+                    break
+            if gemini_item:
+                qinfo = gemini_item.get("quotaInfo", {})
+                frac = qinfo.get("remainingFraction", 1.0)
+                reset_ts = qinfo.get("resetTime")
 
-            weekly_frac = 1.0
-            weekly_reset = "готов"
-            if reset_ts:
-                try:
-                    clean_ts = reset_ts.replace("Z", "+00:00")
-                    target = datetime.fromisoformat(clean_ts)
-                    now = datetime.now(timezone.utc)
-                    diff_sec = int((target - now).total_seconds())
-                    if diff_sec > 6 * 3600:
-                        weekly_frac = 0.0
-                        weekly_reset = format_reset_time(reset_ts)
-                except Exception:
-                    pass
+                has_5h = True
+                frac_5h = frac
+                reset_5h = format_reset_time(reset_ts)
+                reset_iso = reset_ts
+                has_weekly = False
+                weekly_frac = 1.0
+                weekly_reset = "готов"
+                weekly_reset_iso = None
 
-            acc_data["models"].append({
-                "name": "Gemini",
-                "pool_id": "gemini",
-                "fraction": frac,
-                "percentage": int(round(frac * 100)),
-                "reset": format_reset_time(reset_ts),
-                "weekly_fraction": weekly_frac,
-                "weekly_percentage": int(round(weekly_frac * 100)),
-                "weekly_reset": weekly_reset,
-                "icon": "✨"
-            })
+                if reset_ts:
+                    try:
+                        clean_ts = reset_ts.replace("Z", "+00:00")
+                        target = datetime.fromisoformat(clean_ts)
+                        now = datetime.now(timezone.utc)
+                        diff_sec = int((target - now).total_seconds())
+                        if diff_sec > 6 * 3600:
+                            has_weekly = True
+                            weekly_frac = frac
+                            weekly_reset = format_reset_time(reset_ts)
+                            weekly_reset_iso = reset_ts
+                            if frac > 0:
+                                has_5h = False
+                                frac_5h = 1.0
+                                reset_5h = "готов"
+                                reset_iso = None
+                    except Exception:
+                        pass
+
+                gemini_model = {
+                    "name": "Gemini",
+                    "pool_id": "gemini",
+                    "has_5h": has_5h,
+                    "has_weekly": has_weekly,
+                    "fraction": frac_5h,
+                    "percentage": int(round(frac_5h * 100)),
+                    "reset": reset_5h,
+                    "reset_iso": reset_iso,
+                    "weekly_fraction": weekly_frac,
+                    "weekly_percentage": int(round(weekly_frac * 100)),
+                    "weekly_reset": weekly_reset,
+                    "weekly_reset_iso": weekly_reset_iso,
+                    "icon": "✨"
+                }
+                acc_data["models"].insert(0, gemini_model)
 
         # Claude
-        claude_item = None
-        for m_id, m_data in models.items():
-            if "claude" in m_id.lower():
-                claude_item = m_data
-                break
-        if claude_item:
-            qinfo = claude_item.get("quotaInfo", {})
-            frac = qinfo.get("remainingFraction", 1.0)
-            reset_ts = qinfo.get("resetTime")
-            acc_data["models"].append({
-                "name": "Claude",
-                "pool_id": "claude",
-                "fraction": frac,
-                "percentage": int(round(frac * 100)),
-                "reset": format_reset_time(reset_ts),
-                "weekly_fraction": 1.0,
-                "weekly_percentage": 100,
-                "weekly_reset": "готов",
-                "icon": "🧠"
-            })
+        if not has_claude:
+            claude_item = None
+            for m_id, m_data in models.items():
+                if "claude" in m_id.lower():
+                    claude_item = m_data
+                    break
+            if claude_item:
+                qinfo = claude_item.get("quotaInfo", {})
+                frac = qinfo.get("remainingFraction", 1.0)
+                reset_ts = qinfo.get("resetTime")
+                acc_data["models"].append({
+                    "name": "Claude",
+                    "pool_id": "claude",
+                    "fraction": frac,
+                    "percentage": int(round(frac * 100)),
+                    "reset": format_reset_time(reset_ts),
+                    "reset_iso": reset_ts,
+                    "weekly_fraction": 1.0,
+                    "weekly_percentage": 100,
+                    "weekly_reset": "готов",
+                    "icon": "🧠"
+                })
 
     return acc_data
 
@@ -825,6 +855,45 @@ def get_all_quotas_data(force_refresh=False):
         return account_view(merged, current)
 
 
+def _parse_iso_utc(iso_time_str):
+    if not isinstance(iso_time_str, str) or not iso_time_str.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_time_str.strip().replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _carry_forward_weekly_quota(fresh_models, cached_models, now_utc=None):
+    """Preserves valid cached 7-day quota when remote API omits the weekly bucket."""
+    if not fresh_models or not cached_models:
+        return
+    now_dt = now_utc or datetime.now(timezone.utc)
+    cached_by_pool = {
+        m.get("pool_id"): m for m in cached_models
+        if isinstance(m, dict) and m.get("pool_id")
+    }
+    for model in fresh_models:
+        if not isinstance(model, dict) or model.get("has_weekly") is not False:
+            continue
+        if (model.get("percentage") == 0 and "д" in str(model.get("reset", ""))) or "кулдаун" in str(model.get("weekly_reset", "")).lower():
+            continue
+        prev_m = cached_by_pool.get(model.get("pool_id"))
+        if not prev_m or prev_m.get("has_weekly") is not True:
+            continue
+        w_iso = prev_m.get("weekly_reset_iso")
+        reset_dt = _parse_iso_utc(w_iso)
+        if reset_dt is None or reset_dt <= now_dt:
+            continue
+        model["has_weekly"] = True
+        model["weekly_fraction"] = prev_m.get("weekly_fraction", 1.0)
+        model["weekly_percentage"] = prev_m.get("weekly_percentage", 100)
+        model["weekly_reset_iso"] = w_iso
+        model["weekly_reset"] = format_reset_time(w_iso)
+        model["weekly_cached"] = True
+
+
 def merge_quota_results(results, previous):
     prev_cache = {
         email_key(row["email"]): row for row in previous if row.get("status") == "ok"
@@ -836,8 +905,8 @@ def merge_quota_results(results, previous):
     for i, res in enumerate(results):
         acc_key = email_key(res.get("email") or "")
         is_active_acc = bool(active_key and acc_key == active_key)
+        cached_acc = prev_cache.get(acc_key)
         if res.get("status") == "error":
-            cached_acc = prev_cache.get(acc_key)
             should_use_cache = False
             if res.get("error_type") == "network_error":
                 should_use_cache = True
@@ -862,6 +931,8 @@ def merge_quota_results(results, previous):
 
         if "models" in res and isinstance(res["models"], list):
             res["models"] = _filter_active_models(res["models"])
+            if res.get("status") == "ok" and not res.get("cached_fallback") and cached_acc and cached_acc.get("models"):
+                _carry_forward_weekly_quota(res["models"], cached_acc.get("models"))
 
     if not any(row.get("status") == "ok" for row in results):
         results = [
@@ -877,6 +948,48 @@ def merge_quota_results(results, previous):
         ]
 
     return results
+
+
+def snapshot_active_account_cache():
+    """Captures the active IDE account's local Language Server quotas into cache before switching."""
+    try:
+        active_email = get_active_antigravity_account()
+        active_key = email_key(active_email or "")
+        if not active_key:
+            return False
+        local_groups = query_local_quota_summary()
+        if not local_groups:
+            return False
+        parsed_models = _filter_active_models(parse_quota_groups(local_groups))
+        if not parsed_models:
+            return False
+
+        with roster_lock(CONFIG_FILE):
+            accounts = load_accounts()
+            matched = next((acc for acc in accounts if email_key(acc.get("email", "")) == active_key), None)
+            if matched is None:
+                return False
+            cached = read_quota_cache()
+            updated_row = {
+                "email": matched["email"],
+                "status": "ok",
+                "models": parsed_models,
+                "error": None,
+            }
+            replaced = False
+            next_cache = []
+            for row in cached:
+                if email_key(row.get("email", "")) == active_key:
+                    next_cache.append(updated_row)
+                    replaced = True
+                else:
+                    next_cache.append(row)
+            if not replaced:
+                next_cache.append(updated_row)
+            save_quota_cache(next_cache)
+        return True
+    except Exception:
+        return False
 
 
 def render_progress_bar(fraction, width=12):
@@ -931,21 +1044,25 @@ def parse_and_display_quota(account_email, data_or_acc):
             bar_5h = render_progress_bar(m.get("fraction", 1.0), width=5)
             reset_5h = m.get("reset", "готов")
 
-            w_pct = m.get("weekly_percentage", 100)
-            w_reset = m.get("weekly_reset", "готов")
-            w_frac = m.get("weekly_fraction", 1.0)
+            if m.get("has_weekly") is False:
+                week_str = "7дн: [\033[90m·····\033[0m]   —  (нет данных)"
+            else:
+                w_pct = m.get("weekly_percentage", 100)
+                w_reset = m.get("weekly_reset", "готов")
+                w_frac = m.get("weekly_fraction", 1.0)
 
-            is_lockout = (w_pct == 0) or "кулдаун" in str(w_reset).lower() or (m.get("percentage") == 0 and "д" in str(reset_5h))
-            if is_lockout:
-                w_pct = 0
-                w_frac = 0.0
-                if "д" in str(reset_5h) and "д" not in str(w_reset):
-                    w_reset = reset_5h
-                elif "кулдаун" in str(w_reset).lower():
-                    w_reset = str(w_reset).replace("⚠️", "").replace("Кулдаун", "").strip()
+                is_lockout = (w_pct == 0) or "кулдаун" in str(w_reset).lower() or (m.get("percentage") == 0 and "д" in str(reset_5h))
+                if is_lockout:
+                    w_pct = 0
+                    w_frac = 0.0
+                    if "д" in str(reset_5h) and "д" not in str(w_reset):
+                        w_reset = reset_5h
+                    elif "кулдаун" in str(w_reset).lower():
+                        w_reset = str(w_reset).replace("⚠️", "").replace("Кулдаун", "").strip()
 
-            bar_w = render_progress_bar(w_frac, width=5)
-            week_str = f"7дн: {bar_w}  ({w_reset})"
+                bar_w = render_progress_bar(w_frac, width=5)
+                w_label = f"кэш · {w_reset}" if (m.get("weekly_cached") and w_reset != "готов") else w_reset
+                week_str = f"7дн: {bar_w}  ({w_label})"
 
             print(f"  5ч: {bar_5h}  ({reset_5h})  │  {week_str}")
         return
@@ -2241,9 +2358,10 @@ HTML_DASHBOARD_TEMPLATE = """
             else if (pct5h <= 35) { color5h = 'fill-yellow'; pctColor5h = 'color: #fbbf24;'; }
 
             // 2. 7-day weekly pool & Lockout detection
+            const hasWeekly = m.has_weekly !== false;
             const rawWpct = Number(m.weekly_percentage ?? 100);
             const rawWreset = String(m.weekly_reset || 'готов');
-            const isLockout = Boolean(
+            const isLockout = hasWeekly && Boolean(
               m.is_lockout ||
               rawWpct === 0 ||
               rawWreset.toLowerCase().includes('кулдаун') ||
@@ -2266,13 +2384,22 @@ HTML_DASHBOARD_TEMPLATE = """
 
             let color7d = 'fill-green';
             let pctColor7d = 'color: #34d399;';
-            if (isLockout || pct7d <= 15) {
+            if (!hasWeekly) {
+              color7d = '';
+              pctColor7d = 'color: #94a3b8;';
+            } else if (isLockout || pct7d <= 15) {
               color7d = 'fill-red';
               pctColor7d = 'color: #f87171;';
             } else if (pct7d <= 35) {
               color7d = 'fill-yellow';
               pctColor7d = 'color: #fbbf24;';
             }
+
+            const pct7dDisplay = hasWeekly ? `${pct7d}%` : '—';
+            const reset7dDisplay = !hasWeekly
+              ? '(нет данных)'
+              : (m.weekly_cached && reset7d !== 'готов' ? `(кэш · ${reset7d})` : `(${reset7d})`);
+            const trackWidth7d = hasWeekly ? pct7d : 0;
 
             const modelIcon = m.icon || (m.name.toLowerCase().includes('claude') ? '🧠' : '✨');
 
@@ -2309,12 +2436,12 @@ HTML_DASHBOARD_TEMPLATE = """
                         ${isLockout ? '⚠️ 7дн Кулдаун' : '7дн Неделя'}
                       </span>
                       <div class="pool-meta">
-                        <span class="pct-val ${isLockout ? 'pct-lockout' : ''}" style="${pctColor7d}">${pct7d}%</span>
-                        <span class="timer-val">(${reset7d})</span>
+                        <span class="pct-val ${isLockout ? 'pct-lockout' : ''}" style="${pctColor7d}">${pct7dDisplay}</span>
+                        <span class="timer-val">${reset7dDisplay}</span>
                       </div>
                     </div>
                     <div class="progress-track ${isLockout ? 'track-lockout' : ''}">
-                      <div class="progress-fill ${color7d}" style="width: ${pct7d}%;"></div>
+                      <div class="progress-fill ${color7d}" style="width: ${trackWidth7d}%;"></div>
                     </div>
                   </div>
                 </div>
@@ -3391,6 +3518,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
 
             env_root = os.environ.get("ANTIGRAVITY_TEST_ROOT")
             test_root_path = Path(env_root) if env_root else None
+            if not dry_run and test_root_path is None:
+                snapshot_active_account_cache()
             try:
                 res = account_switcher.switch_account(
                     target_email=target_email,
@@ -3730,6 +3859,8 @@ def main():
         is_sim = dry_run or os.environ.get("ANTIGRAVITY_DRY_RUN") == "1"
         mode_note = " (симуляция / dry-run)" if is_sim else ""
         print(f"🔄 Выполняется переключение на аккаунт: {target}{mode_note}...")
+        if not is_sim and test_root_path is None:
+            snapshot_active_account_cache()
         res = account_switcher.switch_account(
             target_email=str(target),
             dry_run=dry_run,
@@ -3737,6 +3868,16 @@ def main():
             interactive=interactive,
             test_root=test_root_path,
         )
+        if not res.success and interactive and res.error == "streaming_active" and not args.force:
+            override_fn = getattr(account_switcher, "show_mac_streaming_override_dialog", None)
+            if callable(override_fn) and override_fn(str(target), dry_run=dry_run):
+                res = account_switcher.switch_account(
+                    target_email=str(target),
+                    dry_run=dry_run,
+                    force=True,
+                    interactive=False,
+                    test_root=test_root_path,
+                )
         if res.success:
             print(f"\n✅ {res.message}")
             if res.dry_run:
@@ -3747,6 +3888,10 @@ def main():
         print(f"\n❌ Ошибка переключения: {res.message}")
         if res.error:
             print(f"   Детали: {res.error}")
+        if interactive and res.error != "user_cancelled":
+            notify_fn = getattr(account_switcher, "send_mac_notification", None)
+            if callable(notify_fn):
+                notify_fn("Antigravity Account Switcher", f"⚠️ {res.message}", dry_run=is_sim)
         sys.exit(1)
 
     accounts = load_accounts()

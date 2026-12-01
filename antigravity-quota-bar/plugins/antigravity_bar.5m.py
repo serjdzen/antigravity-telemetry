@@ -167,6 +167,10 @@ def main():
                     print(f"{row_5h} | font=Menlo size=12 trim=false{c_5h}")
 
                 # 2. 7-day quota row
+                if model.get("has_weekly") is False:
+                    print("   7дн:   [········]   —  (нет данных) | font=Menlo size=12 trim=false color=#6b7280")
+                    continue
+
                 w_pct = model.get("weekly_percentage", 100)
                 w_reset = model.get("weekly_reset", "готов")
                 w_frac = model.get("weekly_fraction", 1.0)
@@ -192,7 +196,8 @@ def main():
                 else:
                     c_w = " color=#000000"
 
-                row_w = f"   7дн:   [{bar_w}] {w_pct:>3}%  ({w_reset})"
+                w_label = f"кэш · {w_reset}" if (model.get("weekly_cached") and w_reset != "готов") else w_reset
+                row_w = f"   7дн:   [{bar_w}] {w_pct:>3}%  ({w_label})"
                 print(f"{row_w} | font=Menlo size=12 trim=false{c_w}")
 
     # Separator before actions

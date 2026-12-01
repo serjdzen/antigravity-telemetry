@@ -208,14 +208,31 @@ class TestPopperianFalsificationPhase2(BasePopperTestCase):
         self.assertTrue(res.success)
         self.assertEqual(res.phase_reached, "completed")
 
-    def test_fp_2_3_lsof_command_hang_or_timeout(self):
-        """FP-2.3: System lsof command hangs / times out.
-        Falsification check: Subprocess timeout of 2.0s triggers gracefully without deadlock.
+    def test_fp_2_3_transcript_recency_and_error_isolation(self):
+        """FP-2.3: Idle TCP keep-alive sockets do not block switching; transcript recency & OS errors behave safely.
+        Falsification check: Fresh transcript triggers guard; stale/missing/unreadable dir returns False safely.
         """
-        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["lsof"], timeout=2.0)):
-            # When lsof times out, process_is_streaming_active catches TimeoutExpired and returns False safely
-            active = process_is_streaming_active(timeout_sec=0.1, dry_run=False)
-            self.assertFalse(active)
+        brain_dir = self.test_root / "brain_probe"
+        conv_logs = brain_dir / "conv-1" / ".system_generated" / "logs"
+        conv_logs.mkdir(parents=True, exist_ok=True)
+        transcript = conv_logs / "transcript.jsonl"
+        transcript.write_text("{}\n", encoding="utf-8")
+
+        env_overrides = {"PROCESS_MOCK": "0", "ANTIGRAVITY_DRY_RUN": "0"}
+        with patch.dict(os.environ, env_overrides):
+            os.environ.pop("ANTIGRAVITY_TEST_ROOT", None)
+            try:
+                self.assertTrue(process_is_streaming_active(brain_dir=brain_dir, recency_sec=3.0, dry_run=False))
+
+                stale_ts = transcript.stat().st_mtime - 20.0
+                os.utime(transcript, (stale_ts, stale_ts))
+                self.assertFalse(process_is_streaming_active(brain_dir=brain_dir, recency_sec=3.0, dry_run=False))
+                self.assertFalse(process_is_streaming_active(brain_dir=self.test_root / "missing", dry_run=False))
+
+                with patch("os.scandir", side_effect=OSError("Permission denied")):
+                    self.assertFalse(process_is_streaming_active(brain_dir=brain_dir, dry_run=False))
+            finally:
+                os.environ["ANTIGRAVITY_TEST_ROOT"] = str(self.test_root)
 
 
 # ==============================================================================
