@@ -399,7 +399,7 @@ class AccountManagementTest(unittest.TestCase):
             quota_bar.main()
         output = output_buf.getvalue()
         self.assertIn("94%", output)
-        self.assertIn("(кэш ·", output)
+        self.assertIn(" · кэш)", output)
 
     def test_merge_does_not_preserve_expired_weekly_and_renders_honest_nodata(self):
         from datetime import datetime, timedelta, timezone
@@ -498,6 +498,61 @@ class AccountManagementTest(unittest.TestCase):
 
         with patch.object(check_quota, "query_local_quota_summary", side_effect=RuntimeError("LS busy")):
             check_quota.snapshot_active_account_cache()
+
+    def test_omitted_remaining_fraction_with_future_reset_reports_zero_percent(self):
+        from datetime import datetime, timedelta, timezone
+
+        future_2h = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+        summary_only_claude = {
+            "groups": [{
+                "displayName": "Claude and GPT models",
+                "buckets": [{"displayName": "Five Hour Limit Remaining", "remainingFraction": 1.0}],
+            }]
+        }
+        exhausted_5h = {"models": {"gemini-3.1-flash-lite": {"quotaInfo": {"resetTime": future_2h}}}}
+
+        with patch.object(check_quota, "refresh_access_token", return_value=("tok", None, None)), \
+             patch.object(check_quota, "query_quota_summary", return_value=summary_only_claude), \
+             patch.object(check_quota, "query_quota", return_value=exhausted_5h):
+            fetched = check_quota.fetch_account_quota({"email": SECOND, "refresh_token": "fixture-two"})
+
+        self.assertEqual(fetched["status"], "ok")
+        gemini = fetched["models"][0]
+        self.assertEqual(gemini["pool_id"], "gemini")
+        self.assertEqual(gemini["percentage"], 0)
+        self.assertEqual(gemini["fraction"], 0.0)
+
+    def test_partial_gemini_timeout_restores_cached_gemini_or_surfaces_error(self):
+        summary_only_claude = {
+            "groups": [{
+                "displayName": "Claude and GPT models",
+                "buckets": [{"displayName": "Five Hour Limit Remaining", "remainingFraction": 0.5}],
+            }]
+        }
+        with patch.object(check_quota, "refresh_access_token", return_value=("tok", None, None)), \
+             patch.object(check_quota, "query_quota_summary", return_value=summary_only_claude), \
+             patch.object(check_quota, "query_quota", return_value=None):
+            fetched = check_quota.fetch_account_quota({"email": SECOND, "refresh_token": "fixture-two"})
+
+        self.assertEqual(fetched["status"], "error")
+        self.assertEqual(fetched["error_type"], "network_error")
+        self.assertEqual(fetched["missing_pools"], ["gemini"])
+
+        previous_with_gemini = quota(SECOND, 66)
+        merged_ok = check_quota.merge_quota_results([fetched], [previous_with_gemini])
+        self.assertEqual(merged_ok[0]["status"], "ok")
+        self.assertTrue(merged_ok[0]["cached_fallback"])
+        self.assertEqual([m["pool_id"] for m in merged_ok[0]["models"]], ["gemini", "claude"])
+        self.assertEqual(merged_ok[0]["models"][0]["percentage"], 66)
+        self.assertEqual(merged_ok[0]["models"][1]["percentage"], 50)
+
+        previous_only_claude = {
+            "email": SECOND,
+            "status": "ok",
+            "models": [{"name": "Claude", "pool_id": "claude", "percentage": 100}],
+        }
+        merged_err = check_quota.merge_quota_results([fetched], [previous_only_claude])
+        self.assertEqual(merged_err[0]["status"], "error")
 
 
 if __name__ == "__main__":

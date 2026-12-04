@@ -196,7 +196,7 @@ def main():
                 else:
                     c_w = " color=#000000"
 
-                w_label = f"кэш · {w_reset}" if (model.get("weekly_cached") and w_reset != "готов") else w_reset
+                w_label = f"{w_reset} · кэш" if (model.get("weekly_cached") and w_reset != "готов") else w_reset
                 row_w = f"   7дн:   [{bar_w}] {w_pct:>3}%  ({w_label})"
                 print(f"{row_w} | font=Menlo size=12 trim=false{c_w}")
 

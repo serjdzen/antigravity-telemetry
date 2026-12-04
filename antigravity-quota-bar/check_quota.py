@@ -506,7 +506,7 @@ def query_local_quota_summary():
             headers={"Content-Type": "application/json", "x-codeium-csrf-token": token},
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
+        with urllib.request.urlopen(req, timeout=4.5) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8"))
                 resp_obj = data.get("response", data)
@@ -518,7 +518,7 @@ def query_local_quota_summary():
     return None
 
 
-def query_quota(access_token, project_id="rising-fact-p41fc"):
+def query_quota(access_token, project_id="rising-fact-p41fc", retries=1):
     headers = {
         "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
@@ -528,18 +528,24 @@ def query_quota(access_token, project_id="rising-fact-p41fc"):
     }
     body = json.dumps({"project": project_id}).encode("utf-8")
 
-    for base_url in ENDPOINTS:
-        target_url = f"{base_url}/v1internal:fetchAvailableModels"
-        req = urllib.request.Request(target_url, data=body, method="POST")
-        for k, v in headers.items():
-            req.add_header(k, v)
+    for attempt in range(retries + 1):
+        for base_url in ENDPOINTS:
+            target_url = f"{base_url}/v1internal:fetchAvailableModels"
+            req = urllib.request.Request(target_url, data=body, method="POST")
+            for k, v in headers.items():
+                req.add_header(k, v)
 
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                if resp.status == 200:
-                    return json.loads(resp.read().decode("utf-8"))
-        except Exception:
-            continue
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    if resp.status == 200:
+                        return json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:
+                code = getattr(exc, "code", None)
+                if code in (400, 401, 403):
+                    return None
+                continue
+        if attempt < retries:
+            time.sleep(0.4)
     return None
 
 
@@ -660,6 +666,18 @@ def recalculate_cached_model(model_dict):
     return m
 
 
+def _extract_remaining_fraction(qinfo, now_utc=None):
+    """Returns remainingFraction, treating omitted fraction with future resetTime as 0.0."""
+    if not isinstance(qinfo, dict):
+        return 1.0
+    if "remainingFraction" in qinfo and qinfo.get("remainingFraction") is not None:
+        return qinfo.get("remainingFraction")
+    reset_dt = _parse_iso_utc(qinfo.get("resetTime"))
+    if reset_dt is not None and reset_dt > (now_utc or datetime.now(timezone.utc)):
+        return 0.0
+    return 1.0
+
+
 def fetch_account_quota(acc):
     email = acc.get("email", "unknown")
     rf_token = acc.get("refresh_token")
@@ -713,10 +731,12 @@ def fetch_account_quota(acc):
     if not has_gemini or not has_claude:
         quota_data = query_quota(access_token)
         if not quota_data or "models" not in quota_data:
-            if not acc_data["models"]:
+            if not has_gemini:
                 acc_data["status"] = "error"
                 acc_data["error"] = "Пустой ответ от Google Quota API"
                 acc_data["error_type"] = "network_error"
+                if has_claude:
+                    acc_data["missing_pools"] = ["gemini"]
             return acc_data
 
         models = quota_data.get("models", {})
@@ -729,55 +749,62 @@ def fetch_account_quota(acc):
                 if "gemini" in m_low and "image" not in m_low and "argon" not in m_low:
                     gemini_item = m_data
                     break
-            if gemini_item:
-                qinfo = gemini_item.get("quotaInfo", {})
-                frac = qinfo.get("remainingFraction", 1.0)
-                reset_ts = qinfo.get("resetTime")
+            if not gemini_item:
+                acc_data["status"] = "error"
+                acc_data["error"] = "Пустой ответ от Google Quota API"
+                acc_data["error_type"] = "network_error"
+                if has_claude:
+                    acc_data["missing_pools"] = ["gemini"]
+                return acc_data
 
-                has_5h = True
-                frac_5h = frac
-                reset_5h = format_reset_time(reset_ts)
-                reset_iso = reset_ts
-                has_weekly = False
-                weekly_frac = 1.0
-                weekly_reset = "готов"
-                weekly_reset_iso = None
+            qinfo = gemini_item.get("quotaInfo", {})
+            frac = _extract_remaining_fraction(qinfo)
+            reset_ts = qinfo.get("resetTime")
 
-                if reset_ts:
-                    try:
-                        clean_ts = reset_ts.replace("Z", "+00:00")
-                        target = datetime.fromisoformat(clean_ts)
-                        now = datetime.now(timezone.utc)
-                        diff_sec = int((target - now).total_seconds())
-                        if diff_sec > 6 * 3600:
-                            has_weekly = True
-                            weekly_frac = frac
-                            weekly_reset = format_reset_time(reset_ts)
-                            weekly_reset_iso = reset_ts
-                            if frac > 0:
-                                has_5h = False
-                                frac_5h = 1.0
-                                reset_5h = "готов"
-                                reset_iso = None
-                    except Exception:
-                        pass
+            has_5h = True
+            frac_5h = frac
+            reset_5h = format_reset_time(reset_ts)
+            reset_iso = reset_ts
+            has_weekly = False
+            weekly_frac = 1.0
+            weekly_reset = "готов"
+            weekly_reset_iso = None
 
-                gemini_model = {
-                    "name": "Gemini",
-                    "pool_id": "gemini",
-                    "has_5h": has_5h,
-                    "has_weekly": has_weekly,
-                    "fraction": frac_5h,
-                    "percentage": int(round(frac_5h * 100)),
-                    "reset": reset_5h,
-                    "reset_iso": reset_iso,
-                    "weekly_fraction": weekly_frac,
-                    "weekly_percentage": int(round(weekly_frac * 100)),
-                    "weekly_reset": weekly_reset,
-                    "weekly_reset_iso": weekly_reset_iso,
-                    "icon": "✨"
-                }
-                acc_data["models"].insert(0, gemini_model)
+            if reset_ts:
+                try:
+                    clean_ts = reset_ts.replace("Z", "+00:00")
+                    target = datetime.fromisoformat(clean_ts)
+                    now = datetime.now(timezone.utc)
+                    diff_sec = int((target - now).total_seconds())
+                    if diff_sec > 6 * 3600:
+                        has_weekly = True
+                        weekly_frac = frac
+                        weekly_reset = format_reset_time(reset_ts)
+                        weekly_reset_iso = reset_ts
+                        if frac > 0:
+                            has_5h = False
+                            frac_5h = 1.0
+                            reset_5h = "готов"
+                            reset_iso = None
+                except Exception:
+                    pass
+
+            gemini_model = {
+                "name": "Gemini",
+                "pool_id": "gemini",
+                "has_5h": has_5h,
+                "has_weekly": has_weekly,
+                "fraction": frac_5h,
+                "percentage": int(round(frac_5h * 100)),
+                "reset": reset_5h,
+                "reset_iso": reset_iso,
+                "weekly_fraction": weekly_frac,
+                "weekly_percentage": int(round(weekly_frac * 100)),
+                "weekly_reset": weekly_reset,
+                "weekly_reset_iso": weekly_reset_iso,
+                "icon": "✨"
+            }
+            acc_data["models"].insert(0, gemini_model)
 
         # Claude
         if not has_claude:
@@ -788,7 +815,7 @@ def fetch_account_quota(acc):
                     break
             if claude_item:
                 qinfo = claude_item.get("quotaInfo", {})
-                frac = qinfo.get("remainingFraction", 1.0)
+                frac = _extract_remaining_fraction(qinfo)
                 reset_ts = qinfo.get("resetTime")
                 acc_data["models"].append({
                     "name": "Claude",
@@ -894,6 +921,46 @@ def _carry_forward_weekly_quota(fresh_models, cached_models, now_utc=None):
         model["weekly_cached"] = True
 
 
+def _restore_cached_account(res, cached_acc):
+    """Restores cached models on fetch failure, blending partial pools when missing_pools is set."""
+    if not cached_acc or not cached_acc.get("models"):
+        return None
+    missing_pools = set(res.get("missing_pools") or [])
+    cached_models = _filter_active_models(cached_acc.get("models", []))
+    if missing_pools:
+        cached_by_pool = {m.get("pool_id"): m for m in cached_models if m.get("pool_id")}
+        if not missing_pools.issubset(cached_by_pool):
+            return None
+        fresh_by_pool = {
+            m.get("pool_id"): m
+            for m in _filter_active_models(res.get("models", []))
+            if m.get("pool_id")
+        }
+        blended = [
+            recalculate_cached_model(cached_by_pool[pool]) if pool in missing_pools else fresh_by_pool[pool]
+            for pool in ("gemini", "claude")
+            if (pool in missing_pools and pool in cached_by_pool) or (pool not in missing_pools and pool in fresh_by_pool)
+        ]
+        for m in _filter_active_models(res.get("models", [])):
+            if m.get("pool_id") not in ("gemini", "claude"):
+                blended.append(m)
+        return {
+            "email": res.get("email", cached_acc.get("email")),
+            "status": "ok",
+            "models": blended,
+            "error": None,
+            "cached_fallback": True,
+            "transient_error": res.get("error"),
+        }
+    return {
+        **cached_acc,
+        "status": "ok",
+        "models": [recalculate_cached_model(m) for m in cached_models],
+        "cached_fallback": True,
+        "transient_error": res.get("error"),
+    }
+
+
 def merge_quota_results(results, previous):
     prev_cache = {
         email_key(row["email"]): row for row in previous if row.get("status") == "ok"
@@ -915,19 +982,11 @@ def merge_quota_results(results, previous):
                 # Preserve valid cached quotas instead of flashing a false error.
                 should_use_cache = True
 
-            if should_use_cache and cached_acc and cached_acc.get("models"):
-                updated_models = [
-                    recalculate_cached_model(m)
-                    for m in _filter_active_models(cached_acc.get("models", []))
-                ]
-                results[i] = {
-                    **cached_acc,
-                    "status": "ok",
-                    "models": updated_models,
-                    "cached_fallback": True,
-                    "transient_error": res.get("error")
-                }
-                res = results[i]
+            if should_use_cache:
+                restored = _restore_cached_account(res, cached_acc)
+                if restored is not None:
+                    results[i] = restored
+                    res = results[i]
 
         if "models" in res and isinstance(res["models"], list):
             res["models"] = _filter_active_models(res["models"])
@@ -936,14 +995,7 @@ def merge_quota_results(results, previous):
 
     if not any(row.get("status") == "ok" for row in results):
         results = [
-            {
-                **cached,
-                "models": [
-                    recalculate_cached_model(model)
-                    for model in _filter_active_models(cached.get("models", []))
-                ],
-                "cached_fallback": True,
-            } if (cached := prev_cache.get(email_key(row["email"]))) else row
+            restored if (restored := _restore_cached_account(row, prev_cache.get(email_key(row["email"])))) else row
             for row in results
         ]
 
@@ -1061,7 +1113,7 @@ def parse_and_display_quota(account_email, data_or_acc):
                         w_reset = str(w_reset).replace("⚠️", "").replace("Кулдаун", "").strip()
 
                 bar_w = render_progress_bar(w_frac, width=5)
-                w_label = f"кэш · {w_reset}" if (m.get("weekly_cached") and w_reset != "готов") else w_reset
+                w_label = f"{w_reset} · кэш" if (m.get("weekly_cached") and w_reset != "готов") else w_reset
                 week_str = f"7дн: {bar_w}  ({w_label})"
 
             print(f"  5ч: {bar_5h}  ({reset_5h})  │  {week_str}")
@@ -2398,7 +2450,7 @@ HTML_DASHBOARD_TEMPLATE = """
             const pct7dDisplay = hasWeekly ? `${pct7d}%` : '—';
             const reset7dDisplay = !hasWeekly
               ? '(нет данных)'
-              : (m.weekly_cached && reset7d !== 'готов' ? `(кэш · ${reset7d})` : `(${reset7d})`);
+              : (m.weekly_cached && reset7d !== 'готов' ? `(${reset7d} · кэш)` : `(${reset7d})`);
             const trackWidth7d = hasWeekly ? pct7d : 0;
 
             const modelIcon = m.icon || (m.name.toLowerCase().includes('claude') ? '🧠' : '✨');
