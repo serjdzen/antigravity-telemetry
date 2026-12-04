@@ -81,8 +81,10 @@ CONFIG_FILE = os.path.join(SCRIPT_DIR, "accounts.json")
 GLOBAL_CONFIG_FILE = os.path.expanduser("~/.antigravity_accounts.json")
 CACHE_FILE = os.path.join(SCRIPT_DIR, ".quota_cache.json")
 TOKEN_CACHE_FILE = os.path.join(SCRIPT_DIR, ".token_cache.json")
+SWIFTBAR_PLUGIN_NAME = "antigravity_bar.1m.py"
 TOKEN_CACHE_SAFETY_MARGIN_SEC = 300
 DEFAULT_ACCESS_TOKEN_TTL_SEC = 3600
+BACKGROUND_INACTIVE_COOLDOWN_SEC = 5 * 60
 INACTIVE_POLL_MIN_TTL_SEC = 45 * 60
 INACTIVE_POLL_MAX_TTL_SEC = 75 * 60
 ERROR_RETRY_TTL_SEC = 15 * 60
@@ -281,7 +283,7 @@ def account_view(rows, accounts):
     """Join the latest settings with quota data, keeping the roster authoritative and MRU-sorted."""
     quota_fields = (
         "status", "models", "error", "error_type", "cached_fallback", "transient_error",
-        "fetched_at", "next_poll_at",
+        "fetched_at", "next_poll_at", "poll_source",
     )
     by_email = {email_key(row["email"]): row for row in rows}
     active = email_key(get_active_antigravity_account() or "")
@@ -806,6 +808,10 @@ def _extract_remaining_fraction(qinfo, now_utc=None):
     return 1.0
 
 
+def is_local_ide_running():
+    return discover_local_language_server()[0] is not None
+
+
 def fetch_account_quota(acc):
     email = acc.get("email", "unknown")
     rf_token = acc.get("refresh_token")
@@ -827,9 +833,11 @@ def fetch_account_quota(acc):
             parsed_models = parse_quota_groups(local_groups)
             if parsed_models:
                 acc_data["models"] = parsed_models
+                acc_data["poll_source"] = "local_ipc"
                 return acc_data
 
     # 1. Fallback / Standard query via Google Cloud Code API
+    acc_data["poll_source"] = "cloud_api"
     if not rf_token:
         acc_data["status"] = "error"
         acc_data["error"] = "Отсутствует refresh token"
@@ -1000,13 +1008,15 @@ def _stagger_manual_poll():
     time.sleep(random.uniform(MANUAL_STAGGER_MIN_SEC, MANUAL_STAGGER_MAX_SEC))
 
 
-def _next_due_inactive(accounts, cached, now):
+def _next_due_inactive(accounts, cached, now, *, preferred_key=None):
     due = []
     for account in accounts:
-        previous = cached.get(email_key(account["email"]), {})
+        key = email_key(account["email"])
+        priority = key != preferred_key
+        previous = cached.get(key, {})
         fetched_at = _parse_iso_utc(previous.get("fetched_at"))
         if previous.get("status", "pending") == "pending" or fetched_at is None:
-            due.append((datetime.min.replace(tzinfo=timezone.utc), account))
+            due.append(((priority, datetime.min.replace(tzinfo=timezone.utc)), account))
             continue
         next_poll = _parse_iso_utc(previous.get("next_poll_at"))
         if next_poll is None:
@@ -1014,7 +1024,7 @@ def _next_due_inactive(accounts, cached, now):
             ttl = ERROR_RETRY_TTL_SEC if retry else INACTIVE_POLL_MIN_TTL_SEC
             next_poll = fetched_at + timedelta(seconds=ttl)
         if next_poll <= now:
-            due.append((fetched_at, account))
+            due.append(((priority, fetched_at), account))
     return min(due, key=lambda item: item[0])[1] if due else None
 
 
@@ -1029,7 +1039,7 @@ def _poll_account(account):
 
 
 def get_all_quotas_data(force_refresh=False, poll_mode="background"):
-    """Poll the active account and schedule inactive accounts according to the caller's mode."""
+    """Poll live quotas and use per-account schedules for background cloud requests."""
     manual = poll_mode == "manual"
     with roster_lock(CONFIG_FILE):
         accounts = load_accounts()
@@ -1037,25 +1047,21 @@ def get_all_quotas_data(force_refresh=False, poll_mode="background"):
         _touch_active_account_locked(accounts, active_key)
         registered = {email_key(row["email"]): row for row in accounts if not row.get("archived")}
         cached = read_quota_cache()
+        if not registered:
+            if cached:
+                try:
+                    save_quota_cache([])
+                except OSError:
+                    pass
+            return account_view([], accounts)
+
         eligible_cache = [row for row in cached if email_key(row["email"]) in registered]
         active = registered.get(active_key)
         inactive = [row for key, row in registered.items() if key != active_key]
         by_email = {email_key(row["email"]): row for row in eligible_cache}
-        try:
-            fresh = time.time() - os.path.getmtime(CACHE_FILE) < 360
-        except OSError:
-            fresh = False
-        if not manual and not force_refresh and fresh:
-            reusable = (
-                by_email.get(active_key, {}).get("status") == "ok" if active
-                else any(row.get("status") == "ok" for row in eligible_cache)
-            )
-            if reusable:
-                if eligible_cache != cached:
-                    save_quota_cache(eligible_cache)
-                return account_view(eligible_cache, accounts)
 
-    results = [_poll_account(active)] if active else []
+    ide_running = not manual and is_local_ide_running()
+    results = [_poll_account(active)] if active and (manual or ide_running) else []
     if manual and inactive:
         with ThreadPoolExecutor(max_workers=MANUAL_MAX_WORKERS) as executor:
             jobs = []
@@ -1065,8 +1071,20 @@ def get_all_quotas_data(force_refresh=False, poll_mode="background"):
                 jobs.append(executor.submit(_poll_account, account))
             results.extend(job.result() for job in jobs)
     elif not manual:
-        due = _next_due_inactive(inactive, by_email, datetime.now(timezone.utc))
-        if due:
+        now_utc = datetime.now(timezone.utc)
+        inactive_candidates = inactive if ide_running else registered.values()
+        due = _next_due_inactive(
+            inactive_candidates, by_email, now_utc,
+            preferred_key=None if ide_running else active_key,
+        )
+        # Legacy rows have no source. Only the live account could have used IPC.
+        if due and not any(
+            (row.get("poll_source") != "local_ipc" if row.get("poll_source")
+             else not ide_running or key != active_key)
+            and (fetched_at := _parse_iso_utc(row.get("fetched_at"))) is not None
+            and (now_utc - fetched_at).total_seconds() < BACKGROUND_INACTIVE_COOLDOWN_SEC
+            for key, row in by_email.items()
+        ):
             results.append(_poll_account(due))
 
     # A preferences change or OAuth replacement may have completed during the poll.
@@ -1140,6 +1158,10 @@ def _restore_cached_account(res, cached_acc):
     """Restores cached models on fetch failure, blending partial pools when missing_pools is set."""
     if not cached_acc or not cached_acc.get("models"):
         return None
+    # Keep the source of the latest attempt so failed cloud polls also count toward cooldown.
+    poll_source = {
+        "poll_source": res.get("poll_source", cached_acc.get("poll_source")),
+    }
     missing_pools = set(res.get("missing_pools") or [])
     cached_models = _filter_active_models(cached_acc.get("models", []))
     if missing_pools:
@@ -1160,6 +1182,7 @@ def _restore_cached_account(res, cached_acc):
             if m.get("pool_id") not in ("gemini", "claude"):
                 blended.append(m)
         return {
+            **poll_source,
             "email": res.get("email", cached_acc.get("email")),
             "status": "ok",
             "models": blended,
@@ -1169,6 +1192,7 @@ def _restore_cached_account(res, cached_acc):
         }
     return {
         **cached_acc,
+        **poll_source,
         "status": "ok",
         "models": [recalculate_cached_model(m) for m in cached_models],
         "cached_fallback": True,
@@ -1244,6 +1268,7 @@ def snapshot_active_account_cache():
                 "status": "ok",
                 "models": parsed_models,
                 "error": None,
+                "poll_source": "local_ipc",
                 "fetched_at": now_utc.isoformat(),
                 "next_poll_at": (now_utc + timedelta(seconds=ttl)).isoformat(),
             }
@@ -2618,7 +2643,7 @@ HTML_DASHBOARD_TEMPLATE = """
         console.warn("API fetch error:", err);
         if (location.protocol === 'file:' && force) {
           updatedEl.innerText = "Запрос обновления через меню-бар...";
-          window.location.href = "swiftbar://refreshPlugin?name=antigravity_bar.5m.py";
+          window.location.href = "swiftbar://refreshPlugin?name=__SWIFTBAR_PLUGIN_NAME__";
           setTimeout(() => location.reload(), 2500);
           return;
         }
@@ -3785,12 +3810,12 @@ HTML_DASHBOARD_TEMPLATE = """
 
     // Initial fetch
     fetchData();
-    // Auto-refresh every 5 minutes
-    setInterval(fetchData, 300000);
+    // Auto-refresh every minute
+    setInterval(fetchData, 60000);
   </script>
 </body>
 </html>
-"""
+""".replace("__SWIFTBAR_PLUGIN_NAME__", SWIFTBAR_PLUGIN_NAME)
 
 
 def load_token_analytics_data():
@@ -3812,7 +3837,7 @@ def trigger_swiftbar_refresh():
         return
     try:
         subprocess.Popen(
-            ["/usr/bin/open", "-g", "swiftbar://refreshPlugin?name=antigravity_bar.5m.py"],
+            ["/usr/bin/open", "-g", f"swiftbar://refreshPlugin?name={SWIFTBAR_PLUGIN_NAME}"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,

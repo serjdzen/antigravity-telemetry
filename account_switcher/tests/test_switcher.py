@@ -435,7 +435,7 @@ class TestTier1FeaturesInIsolation(BaseIsolatedTestCase):
         self.assertEqual(self.env["db_path"].stat().st_mtime, db_mtime_before)
 
     def _load_swiftbar_plugin(self):
-        plugin_path = Path(__file__).resolve().parent.parent.parent / "antigravity-quota-bar" / "plugins" / "antigravity_bar.5m.py"
+        plugin_path = Path(__file__).resolve().parent.parent.parent / "antigravity-quota-bar" / "plugins" / "antigravity_bar.1m.py"
         spec = importlib.util.spec_from_file_location("antigravity_bar", str(plugin_path))
         bar_mod = importlib.util.module_from_spec(spec)
         prev_dont_write = sys.dont_write_bytecode

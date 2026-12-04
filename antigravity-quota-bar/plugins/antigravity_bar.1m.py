@@ -7,13 +7,14 @@
 <xbar.dependencies>python3</xbar.dependencies>
 
 SwiftBar / xbar plugin for Antigravity Quota Monitoring.
-Runs every 15 minutes, or on demand via 'Refresh'.
+Runs every minute, or on demand via 'Refresh'.
 """
 
 import os
 import sys
 import socket
 import subprocess
+import time
 
 # Prevent any socket or network call from hanging indefinitely
 socket.setdefaulttimeout(8)
@@ -25,6 +26,7 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 # Import core quota checker from parent project folder (using realpath to support symlinks)
 PLUGIN_DIR = os.path.dirname(os.path.realpath(__file__))
 PROJECT_DIR = os.path.dirname(PLUGIN_DIR)
+TOKEN_SYNC_MIN_INTERVAL_SEC = 300
 sys.path.insert(0, PROJECT_DIR)
 
 try:
@@ -41,7 +43,16 @@ def trigger_background_token_sync():
     Launches background token analytics sync detached from SwiftBar.
     Ensures active sessions are incrementally cached before they can be deleted from UI.
     """
-    token_sync_script = os.path.join(os.path.dirname(PROJECT_DIR), "token_analytics", "sync_cache.py")
+    analytics_dir = os.path.join(os.path.dirname(PROJECT_DIR), "token_analytics")
+    analysis_path = os.path.join(analytics_dir, "antigravity_token_analysis.json")
+    try:
+        analysis_age = time.time() - os.path.getmtime(analysis_path)
+    except OSError:
+        analysis_age = None
+    if analysis_age is not None and analysis_age < TOKEN_SYNC_MIN_INTERVAL_SEC:
+        return
+
+    token_sync_script = os.path.join(analytics_dir, "sync_cache.py")
     if os.path.exists(token_sync_script):
         try:
             subprocess.Popen(

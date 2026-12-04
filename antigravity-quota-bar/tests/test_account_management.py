@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT))
 import check_quota
 
 
-PLUGIN_PATH = ROOT / "plugins" / "antigravity_bar.5m.py"
+PLUGIN_PATH = ROOT / "plugins" / "antigravity_bar.1m.py"
 PLUGIN_SPEC = importlib.util.spec_from_file_location("quota_bar_plugin", PLUGIN_PATH)
 quota_bar = importlib.util.module_from_spec(PLUGIN_SPEC)
 _prev_dont_write_bytecode = sys.dont_write_bytecode
@@ -67,7 +67,11 @@ class AccountManagementTest(unittest.TestCase):
         self.active = self.enterContext(patch.object(
             check_quota, "get_active_antigravity_account", return_value=None,
         ))
+        self.ide_running = self.enterContext(patch.object(
+            check_quota, "is_local_ide_running", return_value=True, create=True,
+        ))
         self.enterContext(patch.object(check_quota, "load_token_analytics_data", return_value=None))
+        self.sync_tokens = quota_bar.trigger_background_token_sync
         self.enterContext(patch.object(quota_bar, "trigger_background_token_sync"))
         self.swiftbar_refresh = self.enterContext(patch.object(check_quota, "trigger_swiftbar_refresh"))
         self.config.write_text(json.dumps([
@@ -118,6 +122,31 @@ class AccountManagementTest(unittest.TestCase):
         with patch.object(check_quota, "get_all_quotas_data", return_value=[]) as poll:
             self.plugin_output()
         poll.assert_called_once_with(force_refresh=True, poll_mode="background")
+
+    def test_token_sync_runs_only_when_analysis_is_stale_or_missing(self):
+        project = self.config.parent / "antigravity-quota-bar"
+        analytics = project.parent / "token_analytics"
+        analytics.mkdir()
+        script = analytics / "sync_cache.py"
+        script.touch()
+        analysis = analytics / "antigravity_token_analysis.json"
+        now = datetime.now(timezone.utc).timestamp()
+        with patch.object(quota_bar, "PROJECT_DIR", str(project)), \
+             patch.object(quota_bar.subprocess, "Popen") as launch:
+            for age in (60, 301, None):
+                with self.subTest(age=age):
+                    if age is None:
+                        analysis.unlink()
+                    else:
+                        analysis.touch()
+                        os.utime(analysis, (now - age, now - age))
+                    self.sync_tokens()
+                    if age == 60:
+                        launch.assert_not_called()
+                    else:
+                        launch.assert_called_once()
+                        self.assertEqual(launch.call_args.args[0], [sys.executable, str(script)])
+                    launch.reset_mock()
 
     def test_swiftbar_omits_archived_accounts_entirely(self):
         self.active.return_value = SECOND
@@ -310,7 +339,8 @@ class AccountManagementTest(unittest.TestCase):
             {"email": legacy_error, "status": "error"}, quota(legacy_ok),
             {"email": THIRD, "status": "pending"}, quota(unregistered),
         ])
-        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda row: quota(row["email"])) as fetch:
+        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda row: quota(row["email"])) as fetch, \
+             patch.object(check_quota, "BACKGROUND_INACTIVE_COOLDOWN_SEC", 0, create=True):
             for expected in (THIRD, legacy_error, legacy_ok, old_error, overdue):
                 view = check_quota.get_all_quotas_data(force_refresh=True)
                 self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST, expected])
@@ -332,16 +362,77 @@ class AccountManagementTest(unittest.TestCase):
         self.assertLessEqual(timedelta(minutes=45), next_poll_at - fetched_at)
         self.assertLessEqual(next_poll_at - fetched_at, timedelta(minutes=75))
 
-    def test_fresh_cache_survives_pending_inactive_account_without_poll(self):
+    def test_background_refreshes_live_active_account_with_fresh_cache(self):
         self.active.return_value = FIRST
-        check_quota.save_quota_cache([quota(FIRST)])
-        with patch.object(check_quota, "fetch_account_quota") as fetch:
-            rows = check_quota.get_all_quotas_data()
-        fetch.assert_not_called()
-        self.assertEqual([row["status"] for row in rows], ["ok", "pending"])
+        now = datetime.now(timezone.utc)
+        next_poll = (now + timedelta(minutes=45)).isoformat()
+        check_quota.save_quota_cache([
+            dict(quota(email), fetched_at=now.isoformat(), next_poll_at=next_poll)
+            for email in (FIRST, SECOND)
+        ])
+        with patch.object(check_quota, "fetch_account_quota", return_value=quota(FIRST)) as fetch:
+            check_quota.get_all_quotas_data()
+        self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST])
+
+    def test_background_caches_last_active_when_ide_closed_and_prioritizes_it_when_due(self):
+        self.active.return_value = FIRST
+        self.ide_running.return_value = False
+        now = datetime.now(timezone.utc)
+        active = dict(quota(FIRST), poll_source="local_ipc",
+                      fetched_at=(now - timedelta(hours=1)).isoformat(),
+                      next_poll_at=(now + timedelta(minutes=1)).isoformat())
+        inactive = dict(quota(SECOND), poll_source="cloud_api",
+                        fetched_at=(now - timedelta(hours=2)).isoformat(),
+                        next_poll_at=active["next_poll_at"])
+        check_quota.save_quota_cache([active, inactive])
+        with patch.object(check_quota, "fetch_account_quota", return_value=quota(FIRST)) as fetch:
+            rows = check_quota.get_all_quotas_data(force_refresh=True)
+            fetch.assert_not_called()
+            self.assertEqual(rows[0]["next_poll_at"], active["next_poll_at"])
+
+            active["next_poll_at"] = inactive["next_poll_at"] = (now - timedelta(minutes=1)).isoformat()
+            check_quota.save_quota_cache([active, inactive])
+            check_quota.get_all_quotas_data()
+        self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST])
+
+    def test_background_cooldown_counts_cloud_polls_but_not_local_polls(self):
+        self.active.return_value = FIRST
+        accounts = check_quota.load_accounts()
+        accounts.append({"email": THIRD})
+        check_quota.save_accounts(accounts)
+        check_quota.save_quota_cache([])
+
+        def fetch_quota(account):
+            email = account["email"]
+            return dict(quota(email), poll_source="local_ipc" if email == FIRST else "cloud_api")
+
+        with patch.object(check_quota, "fetch_account_quota", side_effect=fetch_quota) as fetch:
+            rows = check_quota.get_all_quotas_data(force_refresh=True)
+            self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST, SECOND])
+            self.assertEqual([row.get("poll_source") for row in rows], ["local_ipc", "cloud_api", None])
+            fetch.reset_mock()
+
+            # The cloud poll was one tick ago. THIRD is still pending.
+            cached = check_quota.read_quota_cache()
+            for row in cached:
+                row["fetched_at"] = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+            check_quota.save_quota_cache(cached)
+            check_quota.get_all_quotas_data(force_refresh=True)
+            self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST])
+            fetch.reset_mock()
+
+            # Age the cloud poll past the cooldown and keep the latest local poll.
+            cached = check_quota.read_quota_cache()
+            for row in cached:
+                if row["email"] == SECOND:
+                    row["fetched_at"] = (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat()
+            check_quota.save_quota_cache(cached)
+            check_quota.get_all_quotas_data(force_refresh=True)
+            self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST, THIRD])
 
     def test_manual_poll_runs_active_first_and_staggers_inactive_accounts(self):
         self.active.return_value = SECOND
+        self.ide_running.return_value = False
         archived = "archived@example.com"
         accounts = check_quota.load_accounts()
         accounts.extend([{"email": THIRD}, {"email": archived, "archived": True}])

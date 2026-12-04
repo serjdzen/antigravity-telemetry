@@ -116,7 +116,7 @@ An instant local web dashboard (`127.0.0.1:51122`, with standalone `dashboard.ht
   - **Antigravity (`core/scanner.py`):** Parses `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript*.jsonl` and `conversation_summaries.db` (project & title metadata).
   - **OpenAI Codex CLI (`core/codex_scanner.py`):** Recursively parses `~/.codex/sessions/**/*.jsonl` and `archived_sessions/**/*.jsonl`, reading native `event_msg: token_count` events (`input_tokens`, `output_tokens`, `reasoning_output_tokens`) with `total_token_usage` deduplication, skips base64 `input_image` blobs in tool outputs, filters system XML wrappers from `user_prompts`, and tracks subagent sessions (`user_prompts = 0`, full token/call accounting).
 - **Isolated Incremental Caches:** `data/sessions_cache.json` (Antigravity) and `data/codex_sessions_cache.json` (Codex) store `(mtime, size)` fingerprints and retain deleted sessions (`deleted_from_disk: True`) without cross-contamination.
-- **Background Sync (`sync_cache.py`):** Triggered asynchronously by SwiftBar every 5 minutes, exporting unified `antigravity_token_analysis.json` (`all` + `by_provider`).
+- **Background Sync (`sync_cache.py`):** SwiftBar starts an asynchronous sync when `antigravity_token_analysis.json` is missing or at least five minutes old. The file contains `all` and `by_provider` totals.
 - **CLI Audit Engine (`report.py`):** Supports `--provider [all|antigravity|codex]`, `--period [month|week|day]`, `--top`, and `--limit`.
 
 ---
@@ -145,7 +145,7 @@ For developers running autonomous AI agents, cron jobs, or headless coding workf
     - Liquid Glass Web Dashboard: `python antigravity-quota-bar/check_quota.py --dashboard` (opens in your default browser)
     - Historical Token & Context Analytics: `python token_analytics/report.py`
 - **macOS Exclusive Feature:**
-  - **[SwiftBar](https://swiftbar.app/)** menu bar widget (`antigravity_bar.5m.py`) is designed specifically for the native macOS Menu Bar:
+  - **[SwiftBar](https://swiftbar.app/)** menu bar widget (`antigravity_bar.1m.py`) is designed specifically for the native macOS Menu Bar:
     ```bash
     brew install --cask swiftbar
     ```
@@ -204,15 +204,12 @@ python3 antigravity-quota-bar/check_quota.py --switch user@example.com
 **Option B: Symlink into your existing SwiftBar directory**
 If you already maintain a centralized SwiftBar plugins directory:
 ```bash
-ln -s "/path/to/antigravity-telemetry/antigravity-quota-bar/plugins/antigravity_bar.5m.py" ~/path/to/your/swiftbar/plugins/
+ln -s "/path/to/antigravity-telemetry/antigravity-quota-bar/plugins/antigravity_bar.1m.py" ~/path/to/your/swiftbar/plugins/
 ```
 
-**Customizing Refresh Rate:**
-SwiftBar calculates polling frequency directly from the filename:
-- `antigravity_bar.5m.py` ➔ Every 5 minutes (default).
-- `antigravity_bar.1m.py` ➔ Every 1 minute.
-- `antigravity_bar.15m.py` ➔ Every 15 minutes.
-Simply rename the file in `plugins/` to adjust your preferred update interval.
+**Quota refresh**
+
+SwiftBar and the local dashboard refresh every minute. While Antigravity is open, they read the active account's live quotas from its local Language Server via IPC (inter-process communication). When Antigravity is closed, they show cached quotas and refresh due accounts through Google Cloud. The last active account takes priority when due, and background cloud polling waits at least five minutes between due-account requests.
 
 ### 7. Run Unified Historical Token Analytics (Antigravity + Codex)
 Generate a full breakdown of token consumption across local Antigravity and OpenAI Codex CLI sessions:
