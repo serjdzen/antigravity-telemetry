@@ -17,10 +17,10 @@
 
 | Developer Pain Point | How Antigravity Telemetry Solves It |
 |---|---|
-| **Multi-account quota blind spot** — IDE UI only shows the active profile and hides the true 7-day weekly cooldown pool. | **Live Quota Bar (`antigravity-quota-bar/`)** polls all accounts in parallel (~1.5s), displaying both **5h** and **7d** pools with MRU rotation in SwiftBar and the web dashboard. |
-| **Painful account switching & macOS Keychain popup storms** when rotating profiles in Antigravity 2.0. | **Native Account Switcher (`account_switcher/`)** updates `gemini/antigravity` Keychain without `-A`, validates OAuth pre-flight, checks active streaming sockets, and relaunches `Antigravity 2.app` cleanly (**0 Keychain dialogs**). |
+| **Multi-account quota blind spot** — IDE UI only shows the active profile and hides the true 7-day weekly cooldown pool, while naive 5-minute polling blasts all accounts from one IP. | **Live Quota Bar (`antigravity-quota-bar/`)** uses **low-noise staggered polling** (active profile via local IPC; at most 1 due inactive profile per 5m tick with 45–75m random TTL, live cached countdowns, `.token_cache.json`), plus an **Account Archive** pool (0 network requests), displaying both **5h** and **7d** pools with MRU rotation in SwiftBar and the web dashboard. |
+| **Painful account switching & macOS Keychain popup storms** when rotating profiles in Antigravity 2.0. | **Native Account Switcher (`account_switcher/`)** updates `gemini/antigravity` Keychain without `-A`, validates OAuth pre-flight, guards active streaming via `transcript.jsonl` recency, snapshots local 7d quotas, and relaunches `Antigravity 2.app` cleanly (**0 Keychain dialogs**). |
 | **Hidden token burn across multiple AI agents** — long ReAct sessions expand quadratically ($\sim O(N^2)$) across both Antigravity and Codex CLI. | **Unified Local Token Analytics (`token_analytics/`)** scans local Antigravity (`brain/`) and OpenAI Codex CLI (`~/.codex/sessions/`) logs with **zero Codex OAuth**, showing combined & per-agent KPIs, charts, and Top-20 heaviest sessions. |
-| **Headless Linux VPS agents hitting limits silently** during cron or background runs. | **Server Watchdog (`server-watchdog/`)** monitors `agy` CLI quotas on headless servers and sends Telegram alerts at $\le 20\%$ and $\le 5\%$. |
+| **Headless Linux VPS agents hitting limits silently** during cron or background runs. | **Server Watchdog (`server-watchdog/`)** monitors both **`agy` CLI** and **OpenAI Codex CLI** (`wham/usage`) quotas on headless servers and sends Telegram alerts at $\le 20\%$ and $\le 5\%$. |
 
 ---
 
@@ -47,12 +47,12 @@ Developers actively building with **Google Antigravity 2.0** and **OpenAI Codex 
 [1. Live Quota Bar]  [2. Account Switcher]       [3. Token Analytics]   [4. Server Watchdog]
 (antigravity-        (account_switcher/)         (token_analytics/)     (server-watchdog/)
  quota-bar/)               │                               │                   │
-       │             • Antigravity 2.0 macOS     • Antigravity brain/    • Headless VPS Monitor
-• Multi-Account      • Keychain (no -A flag)     • Codex CLI sessions/   • Telegram Alerts
-  OAuth + Local IPC  • Pre-flight OAuth Check    • Isolated Caches         (≤20% & ≤5%)
-• 5h & 7d Pools      • Active Socket Guard       • Native API Counters   • Cron-Ready Daemon
-• MRU Rotation       • SwiftBar / Dashboard      • Combined + Per-Agent
-• SwiftBar & UI        / CLI (--switch)            KPIs & Top-20
+       │             • Antigravity 2.0 macOS     • Antigravity brain/    • AGY + Codex CLI Monitor
+• Staggered Poll &   • Keychain (no -A flag)     • Codex CLI sessions/   • Telegram Alerts
+  Archive (0-ping)   • Pre-flight OAuth Check    • Isolated Caches         (≤20% & ≤5%)
+• OAuth Token Cache  • Transcript Stream Guard   • Native API Counters   • Cron-Ready Daemon
+• 5h & 7d Pools      • SwiftBar / Dashboard      • Combined + Per-Agent
+• MRU + Local IPC      / CLI (--switch)            KPIs & Top-20
 ```
 
 ---
@@ -61,8 +61,9 @@ Developers actively building with **Google Antigravity 2.0** and **OpenAI Codex 
 
 ### 1. ⚡ Live Quota Bar & SwiftBar Widget (`antigravity-quota-bar/`)
 
-- **Multi-Account Concurrent Checking:** Polls all configured Google profiles in parallel via `ThreadPoolExecutor` in **~1.5 seconds**.
-- **Dual Limits & Local IPC Discovery:** Reads live 5-hour and 7-day quota pools for **Gemini** and **Claude** via Google Cloud Code endpoints and deterministic local Language Server IPC (`~/.gemini/antigravity/daemon/hub_*.json` with live PID check).
+- **Low-Noise Staggered Polling & OAuth Token Cache:** Avoids synchronized multi-account bursts from a single IP. In the 5-minute background SwiftBar cycle, the active IDE profile is read via local Language Server IPC (0 external calls while the IDE is open), and **at most 1** due inactive account is refreshed per tick (randomized **45–75m TTL**) while remaining inactive accounts serve live-ticking cached countdowns (`recalculate_cached_model`). Manual refreshes (`--dashboard` Refresh / CLI) stagger inactive queries (`max_workers=2`, `0.4–1.2s` jitter), and `.token_cache.json` (`0600`) caches OAuth access tokens (~50m) with automatic single-retry refresh on HTTP `401`.
+- **Account Archive (Zero-Ping Pool):** Secondary profiles can be moved to an archived pool with **0 network, OAuth, or IPC requests** across background, manual, and CLI runs, and are completely hidden from SwiftBar while retaining editable notes and 1-click restore (queued for the next cycle without an immediate ping).
+- **Dual Limits, Local IPC & Resilient Pro Fallback:** Reads live 5-hour and 7-day quota pools for **Gemini** and **Claude** via Google Cloud Code endpoints and deterministic local Language Server IPC (`~/.gemini/antigravity/daemon/hub_*.json` with live PID check), handling omitted `remainingFraction` with future `resetTime` as `0%`, blending cached Gemini pools on partial timeouts, and carrying forward/snapshotting 7-day weekly quotas across profile switches.
 - **Antigravity 2.0 Active Account & MRU Rotation:** Detects the active profile via `app_storage.json` (`agy.onboarding.lastLoginUsername`), pins it first, and orders remaining profiles by Most Recently Used (`last_used_at`).
 - **Menu Hygiene:** Shortens `@gmail.com` suffixes in the SwiftBar dropdown while preserving full emails for identity, supports custom profile notes, and lets you hide/show secondary accounts from the menu bar.
 - **Zero Background Overhead & Anti-Freeze:** `socket.setdefaulttimeout(8)`, graceful cache fallback (`recalculate_cached_model`), and `sys.dont_write_bytecode = True` to prevent `[?]` SwiftBar artifacts.
@@ -92,7 +93,7 @@ user3
 
 Built specifically for **Antigravity 2.0 on macOS** with full safety guards and rollback support:
 - **Zero Keychain Dialog Storms:** Updates `service="gemini", account="antigravity"` via `/usr/bin/security` strictly without `-A` (matching the IDE's own `go-keyring` contract).
-- **Safe Transaction Pipeline:** Runs pre-flight OAuth token refresh, guards against interrupting active streaming TCP 443 sockets (`--force` to override), updates `app_storage.json` + removes `credential-user-scope` (leaving dead `state.vscdb` untouched), and cleanly relaunches `Antigravity 2.app` while waiting for a fresh `daemon/hub_*.json`.
+- **Safe Transaction Pipeline:** Runs pre-flight OAuth token refresh, guards against interrupting active responses via `transcript.jsonl` recency (`--force` or interactive override dialog), snapshots active 7-day quotas, updates `app_storage.json` + removes `credential-user-scope` (leaving dead `state.vscdb` untouched), and cleanly relaunches `Antigravity 2.app` while waiting for a fresh `daemon/hub_*.json`.
 - **Switch Anywhere:** Click an inactive profile in SwiftBar (with native AppleScript confirmation), click **Make Active** in the Liquid Glass Dashboard (`POST /api/switch` + modal), or run CLI `check_quota.py --switch <email>` (`--dry-run` supported).
 
 ---
@@ -100,7 +101,7 @@ Built specifically for **Antigravity 2.0 on macOS** with full safety guards and 
 ### 3. 🪟 Liquid Glass Dashboard
 
 An instant local web dashboard (`127.0.0.1:51122`, with standalone `dashboard.html` snapshot fallback):
-- **Account Cards (2x3 Grid):** Side-by-side 5h & 7d gauges for Gemini and Claude, custom notes, SwiftBar visibility toggles, account add/remove, and 1-click profile switching.
+- **Account Cards (2x3 Grid) & Archive · Out-of-Ping Section:** Side-by-side 5h & 7d gauges for Gemini and Claude, custom notes, SwiftBar visibility toggles, archive toggle (`📦`), account add/remove, and 1-click profile switching. Archived profiles sit in a compact **Archive · Out-of-Ping** section below the active grid with note editing, `↩ Restore to Ping`, and delete (no quota bars or accidental 1-click switch).
 - **Unified Device Token Analytics:**
   - **Agent Provider Switcher:** Toggle seamlessly between **`All Agents`**, **`Antigravity`**, and **`Codex`**.
   - **Combined & Split KPIs:** In `All Agents` mode, primary KPI cards display combined totals alongside `AGY · Codex` breakdowns.
@@ -123,11 +124,11 @@ An instant local web dashboard (`127.0.0.1:51122`, with standalone `dashboard.ht
 ### 5. 🤖 Headless Server Quota Watchdog (`server-watchdog/`)
 
 For developers running autonomous AI agents, cron jobs, or headless coding workflows on remote Linux servers / VPS:
-- **CLI Quota Inspector:** Direct integration with the `agy` binary (`agy --quota --json`) to monitor sliding 5-hour and 7-day limits in headless environments.
+- **Unified AGY & Codex CLI Quota Inspector:** Monitors both the `agy` binary (`agy --quota --json`) and local **OpenAI Codex CLI** (`wham/usage`) sliding 5-hour and 7-day limits in headless environments.
 - **Proactive Telegram Notifications:**
-  - ⚠️ **Warning Alert:** Triggered at $\le 20\%$ remaining capacity with exact reset countdown.
+  - ⚠️ **Warning Alert:** Triggered at $\le 20\%$ remaining capacity with exact reset countdown (combined or per-provider).
   - 🚨 **Critical Alert:** Triggered at $\le 5\%$ to avoid sudden pipeline disruptions.
-  - ✅ **Recovery Notification:** Dispatched when quotas return to normal ($> 20\%$).
+  - ✅ **Recovery Notification:** Dispatched independently per provider when quotas return to normal ($> 20\%$).
 - **Anti-Spam State Tracking:** State is preserved in `.agy_quota_state.json` to prevent repetitive messaging across scheduled cron executions.
 - **Cron-Ready:** Seamless 1-line setup in `crontab` for automated 3-hour polling.
 
@@ -269,7 +270,7 @@ Based on empirical data from hundreds of analyzed developer sessions:
 ## 🔒 Security & Privacy
 
 - **100% Local-First:** No accounts, prompts, or session logs are ever transmitted to third-party servers. Antigravity quota checks talk directly to official Google Cloud endpoints (`cloudcode-pa.googleapis.com` / `daily-cloudcode-pa.googleapis.com`), while **OpenAI Codex CLI analytics operates 100% offline** by reading local `~/.codex/sessions/` JSONL files without touching Codex OAuth credentials.
-- **No Secret Leakage:** `accounts.json`, `.quota_cache.json`, session caches, and generated dashboards are strictly ignored by `.gitignore`. A safe [accounts.example.json](antigravity-quota-bar/accounts.example.json) is provided as a reference.
+- **No Secret Leakage:** `accounts.json`, `.quota_cache.json`, `.token_cache.json` (`0600` private permissions), session caches, and generated dashboards are strictly ignored by `.gitignore`. A safe [accounts.example.json](antigravity-quota-bar/accounts.example.json) is provided as a reference.
 
 ---
 
