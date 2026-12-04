@@ -132,7 +132,10 @@ def _has_live_antigravity_processes() -> Optional[bool]:
             line_s = line.strip()
             if not line_s:
                 continue
-            if "/Applications/Antigravity 2.app/" in line_s or "/Applications/Antigravity.app/" in line_s:
+            if (
+                "/Applications/Antigravity 2.app/Contents/MacOS/Antigravity" in line_s
+                or "/Applications/Antigravity.app/Contents/MacOS/Antigravity" in line_s
+            ):
                 return True
             if "language_server" in line_s and "--app_data_dir antigravity" in line_s:
                 return True

@@ -39,6 +39,7 @@ from account_switcher.keychain import (
 )
 from account_switcher.process import (
     ProcessSupervisor,
+    _has_live_antigravity_processes,
     get_mock_process_counters,
     is_antigravity_running,
     is_streaming_active as process_is_streaming_active,
@@ -412,6 +413,28 @@ class TestTier1FeaturesInIsolation(BaseIsolatedTestCase):
 
         self.assertTrue(ok)
         self.assertEqual(len(sleep_calls), 2)
+
+    def test_f13d_has_live_antigravity_processes_ignores_orphaned_sidecar_and_schedule(self):
+        """Orphaned sidecar_sdk helpers and multicall schedule processes must not block quit."""
+        cases = [
+            (
+                "84542 /Applications/Antigravity 2.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper --import=file:///Users/dev/.gemini/antigravity/lib/node_modules/sidecar_sdk/register_loader.js main.mjs\n"
+                "16035 /Applications/Antigravity 2.app/Contents/Resources/bin/language_server multicall schedule CRON_TZ=UTC 0 12 * * * agentapi\n",
+                False,
+            ),
+            (
+                "16009 /Applications/Antigravity 2.app/Contents/MacOS/Antigravity\n",
+                True,
+            ),
+            (
+                "16025 /Applications/Antigravity 2.app/Contents/Resources/bin/language_server --standalone --app_data_dir antigravity\n",
+                True,
+            ),
+        ]
+        for ps_stdout, expected in cases:
+            proc = MagicMock(returncode=0, stdout=ps_stdout)
+            with patch("account_switcher.process.subprocess.run", return_value=proc):
+                self.assertEqual(_has_live_antigravity_processes(), expected)
 
     def test_f14_dry_run_simulation_mode(self):
         """Feature 14: Dry-Run Simulation Mode leaves storage layers untouched."""
