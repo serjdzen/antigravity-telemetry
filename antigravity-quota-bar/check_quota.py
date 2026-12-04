@@ -14,6 +14,9 @@ Usage:
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import math
 import os
 import sys
 import json
@@ -21,6 +24,7 @@ import time
 import socket
 import subprocess
 import re
+import random
 import urllib.request
 import urllib.parse
 import webbrowser
@@ -76,6 +80,15 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(SCRIPT_DIR, "accounts.json")
 GLOBAL_CONFIG_FILE = os.path.expanduser("~/.antigravity_accounts.json")
 CACHE_FILE = os.path.join(SCRIPT_DIR, ".quota_cache.json")
+TOKEN_CACHE_FILE = os.path.join(SCRIPT_DIR, ".token_cache.json")
+TOKEN_CACHE_SAFETY_MARGIN_SEC = 300
+DEFAULT_ACCESS_TOKEN_TTL_SEC = 3600
+INACTIVE_POLL_MIN_TTL_SEC = 45 * 60
+INACTIVE_POLL_MAX_TTL_SEC = 75 * 60
+ERROR_RETRY_TTL_SEC = 15 * 60
+MANUAL_STAGGER_MIN_SEC = 0.4
+MANUAL_STAGGER_MAX_SEC = 1.2
+MANUAL_MAX_WORKERS = 2
 
 
 def load_accounts(*, strict=False):
@@ -125,6 +138,7 @@ def register_account(email, refresh_token):
             accounts.append({"email": email, "refresh_token": refresh_token, "added_at": timestamp})
         else:
             account.update(refresh_token=refresh_token, updated_at=timestamp)
+        invalidate_cached_access_token(email)
         save_accounts(accounts)
 
 
@@ -141,6 +155,69 @@ def read_quota_cache():
 
 def save_quota_cache(rows):
     atomic_write(CACHE_FILE, json.dumps(rows, indent=2, ensure_ascii=False))
+
+
+def read_token_cache():
+    try:
+        with open(TOKEN_CACHE_FILE, encoding="utf-8") as source:
+            cached = json.load(source)
+        if isinstance(cached, dict):
+            return cached
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_token_cache(cache):
+    # atomic_write replaces the file with a private (0o600 on POSIX) temporary file.
+    atomic_write(TOKEN_CACHE_FILE, json.dumps(cache, indent=2))
+
+
+def _refresh_token_fingerprint(refresh_token):
+    return hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()
+
+
+def get_cached_access_token(email, refresh_token):
+    entry = read_token_cache().get(email_key(email))
+    if not isinstance(entry, dict):
+        return None
+    expires_at = entry.get("expires_at")
+    token = entry.get("access_token")
+    if (
+        isinstance(token, str) and token
+        and isinstance(expires_at, (int, float))
+        and expires_at > time.time() + TOKEN_CACHE_SAFETY_MARGIN_SEC
+        and entry.get("refresh_token_fingerprint") == _refresh_token_fingerprint(refresh_token)
+    ):
+        return token
+    return None
+
+
+def set_cached_access_token(email, refresh_token, access_token, expires_in=DEFAULT_ACCESS_TOKEN_TTL_SEC):
+    """Store an OAuth result while holding the roster lock."""
+    cache = read_token_cache()
+    cache[email_key(email)] = {
+        "access_token": access_token,
+        "refresh_token_fingerprint": _refresh_token_fingerprint(refresh_token),
+        "expires_at": time.time() + expires_in,
+    }
+    save_token_cache(cache)
+
+
+def invalidate_cached_access_token(email, *, rejected_token=None):
+    """Remove a cached token while holding the roster lock."""
+    cache = read_token_cache()
+    key = email_key(email)
+    entry = cache.get(key)
+    if key in cache and (
+        rejected_token is None or isinstance(entry, dict) and entry.get("access_token") == rejected_token
+    ):
+        del cache[key]
+        save_token_cache(cache)
+
+
+def _connection_id(account):
+    return tuple(account.get(field) for field in ("added_at", "updated_at", "refresh_token"))
 
 
 _EPOCH = datetime(1970, 1, 1)
@@ -166,11 +243,15 @@ def _touch_active_account_locked(accounts, active_email=None):
     target = next((acc for acc in accounts if email_key(acc["email"]) == active), None)
     if target is None:
         return False
+    was_archived = target.get("archived") is True
+    if was_archived:
+        target["archived"] = False
     timestamps = [dt for acc in accounts if (dt := _parse_mru_datetime(acc.get("last_used_at"))) is not None]
     max_dt = max(timestamps, default=None)
     target_dt = _parse_mru_datetime(target.get("last_used_at"))
     if (
-        target_dt is not None
+        not was_archived
+        and target_dt is not None
         and max_dt is not None
         and target_dt == max_dt
         and sum(1 for dt in timestamps if dt == max_dt) == 1
@@ -180,7 +261,7 @@ def _touch_active_account_locked(accounts, active_email=None):
     if max_dt is not None and now_dt <= max_dt:
         now_dt = max_dt + timedelta(microseconds=1)
     target["last_used_at"] = now_dt.isoformat()
-    if os.path.exists(CONFIG_FILE):
+    if was_archived or os.path.exists(CONFIG_FILE):
         save_accounts(accounts)
     return True
 
@@ -198,7 +279,10 @@ def _filter_active_models(models):
 
 def account_view(rows, accounts):
     """Join the latest settings with quota data, keeping the roster authoritative and MRU-sorted."""
-    quota_fields = ("status", "models", "error", "error_type", "cached_fallback", "transient_error")
+    quota_fields = (
+        "status", "models", "error", "error_type", "cached_fallback", "transient_error",
+        "fetched_at", "next_poll_at",
+    )
     by_email = {email_key(row["email"]): row for row in rows}
     active = email_key(get_active_antigravity_account() or "")
     ranked = []
@@ -210,13 +294,18 @@ def account_view(rows, accounts):
             "is_active": key == active,
             "note": account["note"] if isinstance(account.get("note"), str) else "",
             "show_in_swiftbar": account.get("show_in_swiftbar") is not False,
+            "archived": account.get("archived") is True,
         }
         item = {
             "status": "pending",
             **{field: row[field] for field in quota_fields if field in row},
             **preferences,
         }
-        if "models" in item:
+        if item["archived"]:
+            item.update(status="archived", models=[], error=None, cached_fallback=False)
+            item.pop("error_type", None)
+            item.pop("transient_error", None)
+        elif "models" in item:
             item["models"] = [
                 recalculate_cached_model(m) for m in _filter_active_models(item["models"])
             ]
@@ -227,12 +316,13 @@ def account_view(rows, accounts):
     return [item for _, item in ranked]
 
 
-def refresh_access_token(refresh_token, retries=1, return_details=False):
+def refresh_access_token(refresh_token, retries=1, return_details=False, *, include_expiry=False):
     """
     Refreshes Google OAuth access token with automatic retry on transient network errors.
     Returns:
         access_token (str or None) if return_details is False.
         tuple (access_token, error_type, error_msg) if return_details is True.
+        Append the token lifetime in seconds when include_expiry is True with return_details.
     """
     token_url = "https://oauth2.googleapis.com/token"
     payload = urllib.parse.urlencode({
@@ -254,6 +344,14 @@ def refresh_access_token(refresh_token, retries=1, return_details=False):
                 data = json.loads(resp.read().decode("utf-8"))
                 tok = data.get("access_token")
                 if tok:
+                    if return_details and include_expiry:
+                        try:
+                            expires_in = float(data.get("expires_in", DEFAULT_ACCESS_TOKEN_TTL_SEC))
+                            if not math.isfinite(expires_in) or expires_in < 0:
+                                raise ValueError
+                        except (TypeError, ValueError, OverflowError):
+                            expires_in = DEFAULT_ACCESS_TOKEN_TTL_SEC
+                        return tok, None, None, expires_in
                     return (tok, None, None) if return_details else tok
         except urllib.error.HTTPError as e:
             err_code = ""
@@ -287,7 +385,8 @@ def refresh_access_token(refresh_token, retries=1, return_details=False):
             time.sleep(1.0)
 
     if return_details:
-        return None, last_err_type, (last_err_msg or "Не удалось обновить токен")
+        details = (None, last_err_type, last_err_msg or "Не удалось обновить токен")
+        return (*details, None) if include_expiry else details
     return None
 
 
@@ -304,7 +403,26 @@ def fetch_account_email(access_token):
         return "unknown@gmail.com"
 
 
-def query_quota_summary(access_token):
+def _open_quota_request(request, timeout, on_unauthorized):
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        if error.code != 401 or on_unauthorized is None:
+            raise
+        token = on_unauthorized()
+        if not token:
+            raise
+        error.close()
+    request.add_header("Authorization", f"Bearer {token}")
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        if error.code == 401:
+            on_unauthorized()
+        raise
+
+
+def query_quota_summary(access_token, *, on_unauthorized=None):
     """
     Queries Google Cloud Code internal retrieveUserQuotaSummary API.
     Resolves project via loadCodeAssist, then retrieves structured weekly & 5-hour quota groups.
@@ -326,13 +444,17 @@ def query_quota_summary(access_token):
                 headers=headers,
                 method="POST"
             )
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with _open_quota_request(req, 8, on_unauthorized) as resp:
+                headers["Authorization"] = req.get_header("Authorization")
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8"))
                     p = data.get("cloudaicompanionProject")
                     if p and p not in discovered_projects:
                         discovered_projects.append(p)
                         break
+        except urllib.error.HTTPError as error:
+            if error.code == 401 and on_unauthorized is not None:
+                return None
         except Exception:
             pass
 
@@ -348,11 +470,16 @@ def query_quota_summary(access_token):
                     headers=headers,
                     method="POST"
                 )
-                with urllib.request.urlopen(req, timeout=8) as resp:
+                with _open_quota_request(req, 8, on_unauthorized) as resp:
+                    headers["Authorization"] = req.get_header("Authorization")
                     if resp.status == 200:
                         data = json.loads(resp.read().decode("utf-8"))
                         if data and ("groups" in data or "quota_groups" in data or "quotaGroups" in data):
                             return data
+            except urllib.error.HTTPError as error:
+                if error.code == 401 and on_unauthorized is not None:
+                    return None
+                continue
             except Exception:
                 continue
     return None
@@ -518,7 +645,7 @@ def query_local_quota_summary():
     return None
 
 
-def query_quota(access_token, project_id="rising-fact-p41fc", retries=1):
+def query_quota(access_token, project_id="rising-fact-p41fc", retries=1, *, on_unauthorized=None):
     headers = {
         "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
@@ -536,7 +663,8 @@ def query_quota(access_token, project_id="rising-fact-p41fc", retries=1):
                 req.add_header(k, v)
 
             try:
-                with urllib.request.urlopen(req, timeout=10) as resp:
+                with _open_quota_request(req, 10, on_unauthorized) as resp:
+                    headers["Authorization"] = req.get_header("Authorization")
                     if resp.status == 200:
                         return json.loads(resp.read().decode("utf-8"))
             except Exception as exc:
@@ -708,15 +836,50 @@ def fetch_account_quota(acc):
         acc_data["error_type"] = "config_error"
         return acc_data
 
-    access_token, err_type, err_msg = refresh_access_token(rf_token, retries=1, return_details=True)
+    def refresh_and_cache():
+        token, error_type, error_message, *expiry = refresh_access_token(
+            rf_token, retries=1, return_details=True, include_expiry=True,
+        )
+        if token:
+            try:
+                with roster_lock(CONFIG_FILE):
+                    current = next(
+                        (row for row in load_accounts() if email_key(row["email"]) == email_key(email)),
+                        None,
+                    )
+                    if current and not current.get("archived") and _connection_id(current) == _connection_id(acc):
+                        set_cached_access_token(email, rf_token, token, *expiry)
+            except OSError as error:
+                print(f"Unable to save OAuth token cache: {error}", file=sys.stderr)
+        return token, error_type, error_message
+
+    access_token = get_cached_access_token(email, rf_token)
+    can_retry = access_token is not None
+    if not access_token:
+        access_token, err_type, err_msg = refresh_and_cache()
     if not access_token:
         acc_data["status"] = "error"
         acc_data["error"] = err_msg
         acc_data["error_type"] = err_type
         return acc_data
 
+    def on_unauthorized():
+        nonlocal access_token, can_retry
+        try:
+            with roster_lock(CONFIG_FILE):
+                invalidate_cached_access_token(email, rejected_token=access_token)
+        except OSError as error:
+            print(f"Unable to invalidate OAuth token cache: {error}", file=sys.stderr)
+        if not can_retry:
+            return None
+        can_retry = False
+        renewed_token, _, _ = refresh_and_cache()
+        if renewed_token:
+            access_token = renewed_token
+        return renewed_token
+
     # 2. Try modern retrieveUserQuotaSummary
-    summary_data = query_quota_summary(access_token)
+    summary_data = query_quota_summary(access_token, on_unauthorized=on_unauthorized)
     if summary_data:
         groups = summary_data.get("groups") or summary_data.get("quota_groups") or summary_data.get("quotaGroups")
         if not groups and "response" in summary_data:
@@ -729,7 +892,7 @@ def fetch_account_quota(acc):
 
     # 3. Fallback to fetchAvailableModels if summary missed Gemini or Claude pools
     if not has_gemini or not has_claude:
-        quota_data = query_quota(access_token)
+        quota_data = query_quota(access_token, on_unauthorized=on_unauthorized)
         if not quota_data or "models" not in quota_data:
             if not has_gemini:
                 acc_data["status"] = "error"
@@ -833,52 +996,104 @@ def fetch_account_quota(acc):
     return acc_data
 
 
-def get_all_quotas_data(force_refresh=False):
-    """Returns structured list of accounts grouped by quota pools (parallelized)."""
+def _stagger_manual_poll():
+    time.sleep(random.uniform(MANUAL_STAGGER_MIN_SEC, MANUAL_STAGGER_MAX_SEC))
+
+
+def _next_due_inactive(accounts, cached, now):
+    due = []
+    for account in accounts:
+        previous = cached.get(email_key(account["email"]), {})
+        fetched_at = _parse_iso_utc(previous.get("fetched_at"))
+        if previous.get("status", "pending") == "pending" or fetched_at is None:
+            due.append((datetime.min.replace(tzinfo=timezone.utc), account))
+            continue
+        next_poll = _parse_iso_utc(previous.get("next_poll_at"))
+        if next_poll is None:
+            retry = previous.get("status") == "error" or previous.get("cached_fallback")
+            ttl = ERROR_RETRY_TTL_SEC if retry else INACTIVE_POLL_MIN_TTL_SEC
+            next_poll = fetched_at + timedelta(seconds=ttl)
+        if next_poll <= now:
+            due.append((fetched_at, account))
+    return min(due, key=lambda item: item[0])[1] if due else None
+
+
+def _poll_account(account):
+    result = fetch_account_quota(account)
+    now = datetime.now(timezone.utc)
+    ttl = (
+        random.randint(INACTIVE_POLL_MIN_TTL_SEC, INACTIVE_POLL_MAX_TTL_SEC)
+        if result.get("status") == "ok" else ERROR_RETRY_TTL_SEC
+    )
+    return dict(result, fetched_at=now.isoformat(), next_poll_at=(now + timedelta(seconds=ttl)).isoformat())
+
+
+def get_all_quotas_data(force_refresh=False, poll_mode="background"):
+    """Poll the active account and schedule inactive accounts according to the caller's mode."""
+    manual = poll_mode == "manual"
     with roster_lock(CONFIG_FILE):
         accounts = load_accounts()
-        if not accounts:
-            return []
-        _touch_active_account_locked(accounts)
+        active_key = email_key(get_active_antigravity_account() or "")
+        _touch_active_account_locked(accounts, active_key)
+        registered = {email_key(row["email"]): row for row in accounts if not row.get("archived")}
         cached = read_quota_cache()
+        eligible_cache = [row for row in cached if email_key(row["email"]) in registered]
+        active = registered.get(active_key)
+        inactive = [row for key, row in registered.items() if key != active_key]
+        by_email = {email_key(row["email"]): row for row in eligible_cache}
         try:
             fresh = time.time() - os.path.getmtime(CACHE_FILE) < 360
         except OSError:
             fresh = False
-        if not force_refresh and fresh:
-            view = account_view(cached, accounts)
-            if any(row["status"] == "ok" for row in view) and all(row["status"] != "pending" for row in view):
-                return view
+        if not manual and not force_refresh and fresh:
+            reusable = (
+                by_email.get(active_key, {}).get("status") == "ok" if active
+                else any(row.get("status") == "ok" for row in eligible_cache)
+            )
+            if reusable:
+                if eligible_cache != cached:
+                    save_quota_cache(eligible_cache)
+                return account_view(eligible_cache, accounts)
 
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=min(len(accounts), 8)) as executor:
-        results = list(executor.map(fetch_account_quota, accounts))
+    results = [_poll_account(active)] if active else []
+    if manual and inactive:
+        with ThreadPoolExecutor(max_workers=MANUAL_MAX_WORKERS) as executor:
+            jobs = []
+            for account in inactive:
+                if jobs:
+                    _stagger_manual_poll()
+                jobs.append(executor.submit(_poll_account, account))
+            results.extend(job.result() for job in jobs)
+    elif not manual:
+        due = _next_due_inactive(inactive, by_email, datetime.now(timezone.utc))
+        if due:
+            results.append(_poll_account(due))
 
-    # Recheck the connection after polling. An OAuth replacement or delete may have
-    # completed while the requests were in flight.
-    def connection_id(account):
-        return tuple(account.get(field) for field in ("added_at", "updated_at", "refresh_token"))
-
-    connections = {email_key(account["email"]): connection_id(account) for account in accounts}
+    # A preferences change or OAuth replacement may have completed during the poll.
     with roster_lock(CONFIG_FILE):
         current = load_accounts()
         _touch_active_account_locked(current)
+        registered_now = {email_key(row["email"]): row for row in current if not row.get("archived")}
         valid = {
-            key for account in current
-            if (key := email_key(account["email"])) in connections
-            and connections[key] == connection_id(account)
+            key for key, account in registered_now.items()
+            if key in registered and _connection_id(account) == _connection_id(registered[key])
         }
         previous = read_quota_cache()
         results = [row for row in results if email_key(row["email"]) in valid]
+        polled_keys = {email_key(row["email"]) for row in results}
+        timing = {email_key(row["email"]): (row["fetched_at"], row["next_poll_at"]) for row in results}
         merged = merge_quota_results(results, previous)
-        # Preserve newer cached results for accounts added or reauthorized during the poll.
-        merged.extend(row for row in previous if email_key(row["email"]) not in valid)
-        registered = {email_key(account["email"]) for account in current}
-        merged = [row for row in merged if email_key(row["email"]) in registered]
-        try:
-            save_quota_cache(merged)
-        except OSError:
-            pass
+        for row in merged:
+            row["fetched_at"], row["next_poll_at"] = timing[email_key(row["email"])]
+        merged.extend(
+            row for row in previous
+            if (key := email_key(row["email"])) in registered_now and key not in polled_keys
+        )
+        if merged != previous or polled_keys:
+            try:
+                save_quota_cache(merged)
+            except OSError:
+                pass
         return account_view(merged, current)
 
 
@@ -1022,11 +1237,15 @@ def snapshot_active_account_cache():
             if matched is None:
                 return False
             cached = read_quota_cache()
+            now_utc = datetime.now(timezone.utc)
+            ttl = random.randint(INACTIVE_POLL_MIN_TTL_SEC, INACTIVE_POLL_MAX_TTL_SEC)
             updated_row = {
                 "email": matched["email"],
                 "status": "ok",
                 "models": parsed_models,
                 "error": None,
+                "fetched_at": now_utc.isoformat(),
+                "next_poll_at": (now_utc + timedelta(seconds=ttl)).isoformat(),
             }
             replaced = False
             next_cache = []
@@ -2078,6 +2297,36 @@ HTML_DASHBOARD_TEMPLATE = """
       justify-content: flex-end;
       gap: 10px;
     }
+    .archived-section {
+      margin-top: 24px;
+    }
+    .archived-header {
+      margin-bottom: 10px;
+      color: #cbd5e1;
+    }
+    .archived-header h2 {
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .archived-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+      gap: 10px;
+    }
+    .archived-card {
+      display: grid;
+      align-content: start;
+      gap: 8px;
+      min-width: 0;
+      padding: 12px 14px;
+      background: rgba(30, 41, 59, 0.4);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 12px;
+    }
+    .archived-card .unarchive-account {
+      padding: 6px 9px;
+      font-size: 12px;
+    }
   </style>
 </head>
 <body>
@@ -2100,6 +2349,13 @@ HTML_DASHBOARD_TEMPLATE = """
     <div class="grid" id="accounts-container">
       <div class="empty-state">Опрос квот Google Cloud...</div>
     </div>
+
+    <section id="archived-section" class="archived-section" hidden>
+      <div class="archived-header">
+        <h2 id="archived-title">Архив · вне пинга (0)</h2>
+      </div>
+      <div id="archived-accounts-container" class="archived-grid"></div>
+    </section>
 
     <!-- Device Token Analytics Section -->
     <section class="analytics-section" id="token-analytics-section" style="display: none;">
@@ -2379,13 +2635,20 @@ HTML_DASHBOARD_TEMPLATE = """
 
     function renderAccounts(accounts) {
       lastAccountsSig = JSON.stringify(accounts || []);
+      const activePool = (accounts || []).filter(acc => !acc.archived);
+      const archivedPool = (accounts || []).filter(acc => Boolean(acc.archived));
       const container = document.getElementById('accounts-container');
-      if (!accounts || accounts.length === 0) {
-        container.innerHTML = '<div class="empty-state">Нет сохраненных аккаунтов. Нажмите «➕ Добавить аккаунт»</div>';
-        return;
-      }
+      const archivedSection = document.getElementById('archived-section');
+      const archivedContainer = document.getElementById('archived-accounts-container');
+      const noteEditorHtml = canManageAccounts ? `
+        <form class="note-editor" hidden>
+          <input type="text" aria-label="Отметка аккаунта" placeholder="Введите отметку" maxlength="160">
+          <button type="submit" class="btn btn-primary">Сохранить</button>
+          <button type="button" class="btn btn-secondary cancel-note">Отмена</button>
+        </form>
+      ` : '';
 
-      container.innerHTML = accounts.map(acc => {
+      container.innerHTML = activePool.map(acc => {
         const isError = acc.status === 'error';
         const isActive = Boolean(acc.is_active);
         const isPending = acc.status === 'pending';
@@ -2520,16 +2783,11 @@ HTML_DASHBOARD_TEMPLATE = """
                   ${!isActive ? '<button class="btn btn-primary switch-account-btn" type="button">⚡ Сделать активным</button>' : ''}
                   <button class="icon-button edit-note" type="button" aria-label="Изменить отметку" title="Изменить отметку">✎</button>
                   <button class="icon-button toggle-visible" type="button">👁</button>
+                  ${!isActive ? '<button class="icon-button archive-account" type="button" aria-label="Убрать из пинга (в архив)" title="Убрать из пинга (в архив)">📦</button>' : ''}
                   <button class="icon-button delete-account" type="button" aria-label="Удалить аккаунт" title="Удалить аккаунт">🗑</button>
                 ` : ''}
               </div>
-              ${canManageAccounts ? `
-                <form class="note-editor" hidden>
-                  <input type="text" aria-label="Отметка аккаунта" placeholder="Введите отметку" maxlength="160">
-                  <button type="submit" class="btn btn-primary">Сохранить</button>
-                  <button type="button" class="btn btn-secondary cancel-note">Отмена</button>
-                </form>
-              ` : ''}
+              ${noteEditorHtml}
             </div>
             <div class="models-list">
               ${modelsHtml}
@@ -2538,8 +2796,38 @@ HTML_DASHBOARD_TEMPLATE = """
         `;
       }).join('');
 
-      Array.from(container.children).forEach((card, index) => {
-        const account = accounts[index];
+      if (activePool.length === 0) {
+        container.innerHTML = archivedPool.length
+          ? '<div class="empty-state">Все аккаунты в архиве (вне пинга).</div>'
+          : '<div class="empty-state">Нет сохраненных аккаунтов. Нажмите «➕ Добавить аккаунт»</div>';
+      }
+
+      archivedSection.hidden = archivedPool.length === 0;
+      document.getElementById('archived-title').textContent = `Архив · вне пинга (${archivedPool.length})`;
+      archivedContainer.innerHTML = archivedPool.map(() => `
+        <article class="archived-card">
+          <div class="email-badge">
+            <span class="email-text"></span>
+            <span class="account-note" hidden></span>
+          </div>
+          ${canManageAccounts ? `
+            <div class="account-actions">
+              <button class="btn btn-secondary unarchive-account" type="button">↩ Вернуть в пинг</button>
+              <button class="icon-button edit-note" type="button" aria-label="Изменить отметку" title="Изменить отметку">✎</button>
+              <button class="icon-button delete-account" type="button" aria-label="Удалить аккаунт" title="Удалить аккаунт">🗑</button>
+            </div>
+          ` : ''}
+          ${noteEditorHtml}
+        </article>
+      `).join('');
+
+      bindAccountCards(container, activePool);
+      bindAccountCards(archivedContainer, archivedPool);
+    }
+
+    function bindAccountCards(container, accounts) {
+      accounts.forEach((account, index) => {
+        const card = container.children[index];
         const name = card.querySelector('.email-text');
         name.textContent = account.email;
         name.title = account.email;
@@ -2577,19 +2865,39 @@ HTML_DASHBOARD_TEMPLATE = """
       });
 
       const eye = card.querySelector('.toggle-visible');
-      const visible = account.show_in_swiftbar !== false;
-      const effectivelyVisible = account.is_active || visible;
-      const visibilityLabel = account.is_active ? 'Активный аккаунт всегда виден в SwiftBar' :
-        visible ? 'Скрыть в SwiftBar' : 'Показать в SwiftBar';
-      eye.title = visibilityLabel;
-      eye.setAttribute('aria-label', visibilityLabel);
-      eye.disabled = Boolean(account.is_active);
-      eye.classList.toggle('eye-closed', !effectivelyVisible);
-      eye.addEventListener('click', () => {
-        if (document.querySelector('.note-editor:not([hidden])')) return;
-        saveAccountChange('/api/account/preferences', account.email, { show_in_swiftbar: !visible },
-          eye, visible ? 'Аккаунт скрыт в SwiftBar.' : 'Аккаунт показан в SwiftBar.');
-      });
+      if (eye) {
+        const visible = account.show_in_swiftbar !== false;
+        const effectivelyVisible = account.is_active || visible;
+        const visibilityLabel = account.is_active ? 'Активный аккаунт всегда виден в SwiftBar' :
+          visible ? 'Скрыть в SwiftBar' : 'Показать в SwiftBar';
+        eye.title = visibilityLabel;
+        eye.setAttribute('aria-label', visibilityLabel);
+        eye.disabled = Boolean(account.is_active);
+        eye.classList.toggle('eye-closed', !effectivelyVisible);
+        eye.addEventListener('click', () => {
+          if (document.querySelector('.note-editor:not([hidden])')) return;
+          saveAccountChange('/api/account/preferences', account.email, { show_in_swiftbar: !visible },
+            eye, visible ? 'Аккаунт скрыт в SwiftBar.' : 'Аккаунт показан в SwiftBar.');
+        });
+      }
+
+      const archiveBtn = card.querySelector('.archive-account');
+      if (archiveBtn) {
+        archiveBtn.addEventListener('click', () => {
+          if (document.querySelector('.note-editor:not([hidden])')) return;
+          saveAccountChange('/api/account/preferences', account.email, { archived: true },
+            archiveBtn, 'Аккаунт убран в архив (вне пинга).');
+        });
+      }
+
+      const unarchiveBtn = card.querySelector('.unarchive-account');
+      if (unarchiveBtn) {
+        unarchiveBtn.addEventListener('click', () => {
+          if (document.querySelector('.note-editor:not([hidden])')) return;
+          saveAccountChange('/api/account/preferences', account.email, { archived: false },
+            unarchiveBtn, 'Аккаунт возвращён в пинг (обновится в следующем цикле).');
+        });
+      }
 
       const remove = card.querySelector('.delete-account');
       remove.addEventListener('click', () => {
@@ -3613,7 +3921,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             if deleting and settings:
                 raise ValueError
             if not deleting:
-                if not settings or settings.keys() - {"note", "show_in_swiftbar"}:
+                if not settings or settings.keys() - {"note", "show_in_swiftbar", "archived"}:
                     raise ValueError
                 if "note" in settings:
                     note = settings["note"]
@@ -3622,6 +3930,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                     settings["note"] = " ".join(note.splitlines()).strip()
                     settings["note"].encode("utf-8")
                 if "show_in_swiftbar" in settings and not isinstance(settings["show_in_swiftbar"], bool):
+                    raise ValueError
+                if "archived" in settings and not isinstance(settings["archived"], bool):
                     raise ValueError
         except (ValueError, UnicodeError):
             self.send_json(400, {"error": "Проверьте данные. Отметка должна содержать до 160 символов."})
@@ -3634,13 +3944,21 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 if account is None:
                     self.send_json(404, {"error": "Аккаунт уже удалён или не подключён."})
                     return
-                if deleting:
+                archiving = settings.get("archived") is True
+                if archiving and key == email_key(get_active_antigravity_account() or ""):
+                    self.send_json(400, {"error": "Нельзя архивировать текущий активный аккаунт IDE."})
+                    return
+                if deleting or archiving:
                     saved_cache = read_quota_cache()
                     retained_cache = [row for row in saved_cache if email_key(row["email"]) != key]
                     if retained_cache != saved_cache:
                         save_quota_cache(retained_cache)
+                    invalidate_cached_access_token(key)
+                if deleting:
                     accounts = [row for row in accounts if email_key(row["email"]) != key]
                 else:
+                    if "archived" in settings and settings["archived"] != (account.get("archived") is True):
+                        account["updated_at"] = datetime.now().isoformat()
                     account.update(settings)
                 save_accounts(accounts)
         except (OSError, ValueError):
@@ -3684,7 +4002,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             query_params = urllib.parse.parse_qs(parsed.query)
             force = query_params.get("refresh", ["false"])[0].lower() in ("true", "1", "yes")
 
-            data = get_all_quotas_data(force_refresh=force)
+            data = get_all_quotas_data(force_refresh=force, poll_mode="manual" if force else "background")
             active_email = next((row["email"] for row in data if row["is_active"]), None)
 
             # If force refreshed, keep static dashboard.html synchronized on disk
@@ -3875,7 +4193,7 @@ def main():
         return
 
     if args.json:
-        data = get_all_quotas_data(force_refresh=True)
+        data = get_all_quotas_data(force_refresh=True, poll_mode="manual")
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return
 
@@ -3954,9 +4272,16 @@ def main():
         return
 
     print(f"\n📊 Опрос актуальных квот для {len(accounts)} акк...")
-    all_data = get_all_quotas_data(force_refresh=True)
+    all_data = get_all_quotas_data(force_refresh=True, poll_mode="manual")
+    archived = []
     for acc_data in all_data:
-        parse_and_display_quota(acc_data.get("email", "unknown"), acc_data)
+        email = acc_data.get("email", "unknown")
+        if acc_data.get("archived"):
+            archived.append(email)
+        else:
+            parse_and_display_quota(email, acc_data)
+    if archived:
+        print(f"\n📦 В архиве (не опрашиваются): {', '.join(archived)}")
 
     print("\n💡 Чтобы добавить ещё один аккаунт, выполните: python3 check_quota.py --add")
     print("🌐 Чтобы открыть Liquid Glass веб-панель: python3 check_quota.py --dashboard\n")

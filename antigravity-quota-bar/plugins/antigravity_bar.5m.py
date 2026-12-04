@@ -64,7 +64,7 @@ def get_color_for_pct(pct):
 
 def main():
     trigger_background_token_sync()
-    accounts_data = check_quota.get_all_quotas_data(force_refresh=True)
+    accounts_data = check_quota.get_all_quotas_data(force_refresh=True, poll_mode="background")
 
     # Keep static dashboard.html synchronized with fresh menubar data
     try:
@@ -77,7 +77,8 @@ def main():
     active_key = check_quota.email_key(active_email or "")
     visible_accounts = [
         acc for acc in accounts_data
-        if check_quota.email_key(acc["email"]) == active_key or acc.get("show_in_swiftbar", True)
+        if not acc.get("archived")
+        and (check_quota.email_key(acc["email"]) == active_key or acc.get("show_in_swiftbar", True))
     ]
     visible_accounts.sort(key=lambda acc: check_quota.email_key(acc["email"]) != active_key)
     primary_acc = visible_accounts[0] if visible_accounts else {}
@@ -109,7 +110,7 @@ def main():
 
     # Dropdown content (crisp dark text for macOS Light & Dark Mode)
     if not visible_accounts:
-        print("ℹ️ Все аккаунты скрыты" if accounts_data else "ℹ️ Нет подключенных аккаунтов")
+        print("ℹ️ Все аккаунты скрыты или в архиве" if accounts_data else "ℹ️ Нет подключенных аккаунтов")
     for acc in visible_accounts:
         email = acc["email"]
         is_active = check_quota.email_key(email) == active_key

@@ -1,14 +1,19 @@
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
+from urllib.error import HTTPError
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +33,13 @@ finally:
 
 FIRST = "primary@GMAIL.COM"
 SECOND = "work@example.com"
+THIRD = "third@example.com"
+SUMMARY = {
+    "groups": [{
+        "displayName": name,
+        "buckets": [{"displayName": "Five Hour Limit Remaining", "remainingFraction": 0.5}],
+    } for name in ("Gemini Models", "Claude and GPT models")],
+}
 
 
 def quota(email, percentage=43):
@@ -45,16 +57,19 @@ class AccountManagementTest(unittest.TestCase):
         self.config = directory / "accounts.json"
         self.backup = directory / "global.json"
         self.cache = directory / ".quota_cache.json"
+        self.token_cache = directory / ".token_cache.json"
         self.dashboard = directory / "dashboard.html"
         self.enterContext(patch.multiple(
             check_quota, CONFIG_FILE=str(self.config), GLOBAL_CONFIG_FILE=str(self.backup),
             CACHE_FILE=str(self.cache), SCRIPT_DIR=str(directory),
         ))
+        self.enterContext(patch.object(check_quota, "TOKEN_CACHE_FILE", str(self.token_cache), create=True))
         self.active = self.enterContext(patch.object(
             check_quota, "get_active_antigravity_account", return_value=None,
         ))
         self.enterContext(patch.object(check_quota, "load_token_analytics_data", return_value=None))
         self.enterContext(patch.object(quota_bar, "trigger_background_token_sync"))
+        self.swiftbar_refresh = self.enterContext(patch.object(check_quota, "trigger_swiftbar_refresh"))
         self.config.write_text(json.dumps([
             {"email": FIRST, "refresh_token": "fixture-one"},
             {"email": SECOND, "refresh_token": "fixture-two"},
@@ -98,6 +113,36 @@ class AccountManagementTest(unittest.TestCase):
         self.assertNotIn(FIRST, output)
         self.assertIn(f"\n{SECOND} | font=", output)
         self.assertIn(FIRST, self.dashboard.read_text())
+
+    def test_swiftbar_requests_background_polling(self):
+        with patch.object(check_quota, "get_all_quotas_data", return_value=[]) as poll:
+            self.plugin_output()
+        poll.assert_called_once_with(force_refresh=True, poll_mode="background")
+
+    def test_swiftbar_omits_archived_accounts_entirely(self):
+        self.active.return_value = SECOND
+        rows = [quota(FIRST)]
+        with patch.object(check_quota, "get_all_quotas_data", return_value=rows):
+            without_archive = self.plugin_output()
+            rows.append(dict(quota(SECOND, 79), archived=True, show_in_swiftbar=True))
+            output = self.plugin_output()
+
+        self.assertIn("primary | font=", output)
+        self.assertNotIn(SECOND, output)
+        self.assertEqual(output, without_archive)
+
+    def test_swiftbar_empty_state_with_hidden_and_archived_accounts(self):
+        rows = [
+            dict(quota(FIRST), show_in_swiftbar=False),
+            dict(quota(SECOND), archived=True),
+        ]
+        with patch.object(check_quota, "get_all_quotas_data", return_value=rows):
+            output = self.plugin_output()
+
+        self.assertTrue(output.startswith("Antigravity"))
+        self.assertIn("Все аккаунты скрыты или в архиве", output)
+        self.assertNotIn("primary", output)
+        self.assertNotIn(SECOND, output)
 
     def test_note_is_saved_and_displayed_as_text_in_both_views(self):
         note = 'подписка | "Jio" </script>'
@@ -184,6 +229,7 @@ class AccountManagementTest(unittest.TestCase):
         self.assertIn("Добавить", self.plugin_output())
 
     def test_in_flight_poll_cannot_restore_deleted_or_replaced_account(self):
+        self.active.return_value = FIRST
         started = threading.Event()
         deleted = threading.Event()
 
@@ -209,6 +255,282 @@ class AccountManagementTest(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual([row["email"] for row in output if row["status"] == "ok"], [SECOND])
         self.assertNotIn(FIRST, self.cache.read_text())
+
+    def test_archived_accounts_are_never_polled_even_if_old_quota_exists(self):
+        accounts = check_quota.load_accounts()
+        for account in accounts:
+            account["archived"] = True
+        accounts[1].update(note="Сохранено", show_in_swiftbar=False, last_used_at="2026-01-01")
+        check_quota.save_accounts(accounts)
+        stale = quota(SECOND)
+        stale.update(error="old", error_type="network_error", transient_error="old",
+                     cached_fallback=True, fetched_at="2026-01-01T00:00:00+00:00")
+        for mode in ("background", "manual"):
+            with self.subTest(mode=mode), patch.object(check_quota, "fetch_account_quota") as fetch:
+                check_quota.save_quota_cache([quota(FIRST), stale])
+                view = check_quota.get_all_quotas_data(force_refresh=True, poll_mode=mode)
+                fetch.assert_not_called()
+                self.assertEqual(check_quota.read_quota_cache(), [])
+                self.assertEqual([row["email"] for row in view], [SECOND, FIRST])
+                self.assertEqual([row["status"] for row in view], ["archived", "archived"])
+                self.assertEqual(view[0]["note"], "Сохранено")
+                self.assertFalse(view[0]["show_in_swiftbar"])
+                stale_view = check_quota.account_view([stale], accounts)[0]
+                self.assertTrue(stale_view["archived"])
+                self.assertEqual(stale_view["models"], [])
+                self.assertIsNone(stale_view["error"])
+                self.assertFalse(stale_view["cached_fallback"])
+                self.assertEqual(stale_view["fetched_at"], stale["fetched_at"])
+                self.assertNotIn("error_type", stale_view)
+                self.assertNotIn("transient_error", stale_view)
+
+    def test_background_prioritizes_pending_then_oldest_due_and_preserves_healthy_cache(self):
+        self.active.return_value = FIRST
+        now = datetime.now(timezone.utc)
+        old_error = "old-error@example.com"
+        recent_error = "recent-error@example.com"
+        legacy_error = "legacy-error@example.com"
+        legacy_ok = "legacy-ok@example.com"
+        overdue = "overdue@example.com"
+        unregistered = "removed@example.com"
+        accounts = check_quota.load_accounts()
+        accounts.extend({"email": email} for email in (THIRD, old_error, recent_error, overdue, legacy_error, legacy_ok))
+        check_quota.save_accounts(accounts)
+        healthy = quota(SECOND, 79)
+        healthy.update(fetched_at=(now - timedelta(minutes=5)).isoformat(),
+                       next_poll_at=(now + timedelta(minutes=55)).isoformat())
+        healthy["models"][0].update(reset="старый отсчёт", reset_iso=(now + timedelta(hours=2)).isoformat())
+        overdue_row = dict(quota(overdue), fetched_at=(now - timedelta(hours=1)).isoformat(),
+                           next_poll_at=(now - timedelta(minutes=1)).isoformat())
+        recent_error_row = {"email": recent_error, "status": "error",
+                            "fetched_at": (now - timedelta(minutes=5)).isoformat()}
+        check_quota.save_quota_cache([
+            quota(FIRST), healthy, overdue_row, recent_error_row,
+            {"email": old_error, "status": "error", "fetched_at": (now - timedelta(hours=2)).isoformat()},
+            {"email": legacy_error, "status": "error"}, quota(legacy_ok),
+            {"email": THIRD, "status": "pending"}, quota(unregistered),
+        ])
+        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda row: quota(row["email"])) as fetch:
+            for expected in (THIRD, legacy_error, legacy_ok, old_error, overdue):
+                view = check_quota.get_all_quotas_data(force_refresh=True)
+                self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST, expected])
+                fetch.reset_mock()
+            check_quota.get_all_quotas_data(force_refresh=True)
+            self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST])
+        saved = {row["email"]: row for row in check_quota.read_quota_cache()}
+        self.assertNotIn(unregistered, saved)
+        self.assertEqual(saved[SECOND], healthy)
+        self.assertEqual(saved[recent_error], recent_error_row)
+        shown = next(row for row in view if row["email"] == SECOND)
+        self.assertEqual(shown["status"], "ok")
+        self.assertFalse(shown.get("cached_fallback", False))
+        self.assertNotEqual(shown["models"][0]["reset"], healthy["models"][0]["reset"])
+        self.assertEqual(shown["next_poll_at"], healthy["next_poll_at"])
+        fetched_at = datetime.fromisoformat(saved[THIRD]["fetched_at"])
+        next_poll_at = datetime.fromisoformat(saved[THIRD]["next_poll_at"])
+        self.assertEqual(fetched_at.tzinfo, timezone.utc)
+        self.assertLessEqual(timedelta(minutes=45), next_poll_at - fetched_at)
+        self.assertLessEqual(next_poll_at - fetched_at, timedelta(minutes=75))
+
+    def test_fresh_cache_survives_pending_inactive_account_without_poll(self):
+        self.active.return_value = FIRST
+        check_quota.save_quota_cache([quota(FIRST)])
+        with patch.object(check_quota, "fetch_account_quota") as fetch:
+            rows = check_quota.get_all_quotas_data()
+        fetch.assert_not_called()
+        self.assertEqual([row["status"] for row in rows], ["ok", "pending"])
+
+    def test_manual_poll_runs_active_first_and_staggers_inactive_accounts(self):
+        self.active.return_value = SECOND
+        archived = "archived@example.com"
+        accounts = check_quota.load_accounts()
+        accounts.extend([{"email": THIRD}, {"email": archived, "archived": True}])
+        check_quota.save_accounts(accounts)
+        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda row: quota(row["email"])) as fetch, \
+             patch.object(check_quota.time, "sleep") as sleep:
+            rows = check_quota.get_all_quotas_data(force_refresh=True, poll_mode="manual")
+        polled = [arg.args[0]["email"] for arg in fetch.call_args_list]
+        self.assertEqual(polled[0], SECOND)
+        self.assertCountEqual(polled[1:], [FIRST, THIRD])
+        sleep.assert_called_once()
+        self.assertTrue(0.4 <= sleep.call_args.args[0] <= 1.2)
+        self.assertEqual(next(row for row in rows if row["email"] == archived)["status"], "archived")
+
+    def test_archive_rejects_active_account_and_non_boolean_values(self):
+        self.active.return_value = FIRST
+        status, payload = self.request("/api/account/preferences", {"email": FIRST.lower(), "archived": True})
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(payload), {"error": "Нельзя архивировать текущий активный аккаунт IDE."})
+        for invalid in ("true", 1, None):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.request("/api/account/preferences", {"email": SECOND, "archived": invalid})[0], 400)
+        self.assertFalse(check_quota.load_accounts()[0].get("archived", False))
+
+    def test_archive_purges_quota_and_unarchive_returns_pending_without_poll(self):
+        self.active.return_value = FIRST
+        with patch.object(check_quota, "fetch_account_quota") as fetch:
+            status, payload = self.request("/api/account/preferences", {"email": SECOND, "archived": True})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(payload)["accounts"][1]["status"], "archived")
+            self.assertEqual([row["email"] for row in check_quota.read_quota_cache()], [FIRST])
+            self.swiftbar_refresh.reset_mock()
+            status, payload = self.request("/api/account/preferences", {"email": SECOND, "archived": False})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(payload)["accounts"][1]["status"], "pending")
+        self.swiftbar_refresh.assert_not_called()
+        fetch.assert_not_called()
+
+    def test_switching_to_archived_active_account_restores_and_persists_it(self):
+        accounts = check_quota.load_accounts()
+        accounts[0]["last_used_at"] = "2026-02-01"
+        accounts[1].update(archived=True, last_used_at="2026-01-01")
+        self.config.replace(self.backup)  # Only the fallback roster exists.
+        self.backup.write_text(json.dumps(accounts))
+        self.active.return_value = SECOND
+        with check_quota.roster_lock(check_quota.CONFIG_FILE):
+            self.assertTrue(check_quota._touch_active_account_locked(accounts))
+        view = check_quota.account_view([], check_quota.load_accounts())
+        self.assertTrue(self.config.is_file())
+        self.assertFalse(check_quota.load_accounts()[1]["archived"])
+        self.assertGreater(check_quota.load_accounts()[1]["last_used_at"], "2026-02-01")
+        self.assertEqual(view[0]["email"], SECOND)
+        self.assertTrue(view[0]["is_active"])
+
+    def test_http_and_cli_choose_polling_modes(self):
+        rows = [dict(quota(FIRST), is_active=False, archived=False),
+                {"email": SECOND, "is_active": False, "archived": True, "status": "archived"}]
+        with patch.object(check_quota, "get_all_quotas_data", return_value=rows) as poll, \
+             patch.object(check_quota, "parse_and_display_quota") as render, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.request("/api/quotas")[0], 200)
+            self.assertEqual(self.request("/api/quotas?refresh=true")[0], 200)
+            with patch.object(sys, "argv", ["check_quota.py"]):
+                check_quota.main()
+            with patch.object(sys, "argv", ["check_quota.py", "--json"]):
+                check_quota.main()
+        self.assertEqual(poll.call_args_list, [
+            call(force_refresh=False, poll_mode="background"),
+            call(force_refresh=True, poll_mode="manual"),
+            call(force_refresh=True, poll_mode="manual"),
+            call(force_refresh=True, poll_mode="manual"),
+        ])
+        render.assert_called_once_with(FIRST, rows[0])
+        self.assertIn(f"📦 В архиве (не опрашиваются): {SECOND}", output.getvalue())
+
+    def test_refresh_access_token_preserves_previous_return_types(self):
+        def oauth_response(*_args, **_kwargs):
+            return io.BytesIO(b'{"access_token": "fixture"}')
+
+        with patch.object(check_quota.urllib.request, "urlopen", side_effect=oauth_response):
+            self.assertEqual(check_quota.refresh_access_token("refresh"), "fixture")
+            self.assertEqual(check_quota.refresh_access_token("refresh", retries=1, return_details=True),
+                             ("fixture", None, None))
+
+    def test_oauth_token_cache_uses_expiry_fingerprint_and_private_permissions(self):
+        account = check_quota.load_accounts()[1]
+        response = b'{"access_token": "fixture", "expires_in": 600}'
+        with patch.object(check_quota.urllib.request, "urlopen", side_effect=lambda *_a, **_k: io.BytesIO(response)) as oauth, \
+             patch.object(check_quota, "query_quota_summary", return_value=SUMMARY), \
+             patch.object(check_quota.time, "time", return_value=1000) as clock:
+            check_quota.fetch_account_quota(account)
+            clock.return_value = 1299
+            check_quota.fetch_account_quota(dict(account, email=SECOND.upper()))
+            oauth.assert_called_once()
+            cached = json.loads(self.token_cache.read_text())
+            self.assertEqual(cached[SECOND]["access_token"], "fixture")
+            self.assertEqual(cached[SECOND]["refresh_token_fingerprint"],
+                             hashlib.sha256(b"fixture-two").hexdigest())
+            self.assertNotIn("fixture-two", self.token_cache.read_text())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(self.token_cache.stat().st_mode), 0o600)
+            self.assertIsNone(check_quota.get_cached_access_token(SECOND, "rotated-token"))
+            clock.return_value = 1300
+            check_quota.fetch_account_quota(account)
+            self.assertEqual(oauth.call_count, 2)
+
+    def test_cached_token_401_retries_only_the_rejected_query(self):
+        account = check_quota.load_accounts()[1]
+        for rejected_query in ("loadCodeAssist", "retrieveUserQuotaSummary", "fetchAvailableModels"):
+            with self.subTest(query=rejected_query):
+                self.token_cache.unlink(missing_ok=True)
+                requests = []
+
+                def urlopen(request, **_kwargs):
+                    endpoint = request.full_url.rsplit(":", 1)[-1]
+                    authorization = request.get_header("Authorization")
+                    requests.append((endpoint, authorization))
+                    if request.full_url.endswith("/token"):
+                        token = "fresh" if len(requests) > 1 else "cached"
+                        return io.BytesIO(json.dumps({"access_token": token}).encode())
+                    if endpoint == rejected_query and authorization == "Bearer cached":
+                        raise HTTPError(request.full_url, 401, "Unauthorized", {}, None)
+                    if endpoint == "retrieveUserQuotaSummary":
+                        groups = SUMMARY["groups"][1:] if rejected_query == "fetchAvailableModels" else SUMMARY["groups"]
+                        data = {"groups": groups}
+                    elif endpoint == "fetchAvailableModels":
+                        data = {"models": {"gemini-3.1-flash-lite": {"quotaInfo": {"remainingFraction": 0.6}}}}
+                    else:
+                        data = {"cloudaicompanionProject": "test-project"}
+                    response = io.BytesIO(json.dumps(data).encode())
+                    response.status = 200
+                    return response
+
+                with patch.object(check_quota.urllib.request, "urlopen", side_effect=urlopen), \
+                     patch.object(check_quota, "query_quota_summary", return_value=SUMMARY):
+                    self.assertEqual(check_quota.fetch_account_quota(account)["status"], "ok")
+                self.assertEqual(check_quota.get_cached_access_token(SECOND, "fixture-two"), "cached")
+                requests[:] = [("seed", None)]
+                with patch.object(check_quota.urllib.request, "urlopen", side_effect=urlopen):
+                    self.assertEqual(check_quota.fetch_account_quota(account)["status"], "ok")
+                self.assertEqual([auth for endpoint, auth in requests if endpoint == rejected_query],
+                                 ["Bearer cached", "Bearer fresh"])
+                self.assertEqual(sum(endpoint.endswith("/token") for endpoint, _ in requests), 1)
+                if rejected_query == "fetchAvailableModels":
+                    self.assertEqual(sum(endpoint == "retrieveUserQuotaSummary" for endpoint, _ in requests), 1)
+                self.assertEqual(check_quota.get_cached_access_token(SECOND, "fixture-two"), "fresh")
+
+    def test_token_cache_is_invalidated_by_reauth_archive_and_delete(self):
+        with patch.object(check_quota.urllib.request, "urlopen",
+                          side_effect=lambda *_a, **_k: io.BytesIO(b'{"access_token": "fixture"}')), \
+             patch.object(check_quota, "query_quota_summary", return_value=SUMMARY):
+            for action in ("reauth", "archive", "delete"):
+                with self.subTest(action=action):
+                    check_quota.fetch_account_quota(check_quota.load_accounts()[1])
+                    self.assertIn(SECOND, json.loads(self.token_cache.read_text()))
+                    if action == "reauth":
+                        check_quota.register_account(SECOND.upper(), "rotated-token")
+                    else:
+                        body = {"email": SECOND}
+                        if action == "archive":
+                            body["archived"] = True
+                        self.assertEqual(self.request("/api/account/" + ("preferences" if action == "archive" else "delete"), body)[0], 200)
+                    self.assertNotIn(SECOND, json.loads(self.token_cache.read_text()))
+                    if action == "archive":
+                        check_quota.register_account(SECOND, "archived-refresh")
+                        self.assertTrue(check_quota.load_accounts()[1]["archived"])
+                        self.assertEqual(self.request("/api/account/preferences", {"email": SECOND, "archived": False})[0], 200)
+
+    def test_generated_dashboard_includes_compact_archived_cards(self):
+        self.assertEqual(self.request("/api/account/preferences", {
+            "email": SECOND, "archived": True,
+        })[0], 200)
+        check_quota.generate_static_dashboard()
+        html = self.dashboard.read_text(encoding="utf-8")
+
+        self.assertIn('id="archived-section" class="archived-section" hidden', html)
+        self.assertLess(html.index('id="accounts-container"'), html.index('id="archived-section"'))
+        self.assertLess(html.index('id="archived-section"'), html.index('id="token-analytics-section"'))
+        self.assertIn('class="icon-button archive-account"', html)
+        self.assertIn('<article class="archived-card">', html)
+        archived_card = html.split('<article class="archived-card">', 1)[1].split("</article>", 1)[0]
+        self.assertIn("unarchive-account", archived_card)
+        self.assertIn("Вернуть в пинг", archived_card)
+        self.assertIn('<form class="note-editor" hidden>', html)
+        self.assertIn("${noteEditorHtml}", archived_card)
+        for control in ("email-text", "account-note", "edit-note", "delete-account"):
+            self.assertIn(control, archived_card)
+        for control in ("switch-account-btn", "toggle-visible", "models-list", "progress-track", "progress-fill"):
+            self.assertNotIn(control, archived_card)
 
     def test_generated_dashboard_avoids_heavy_blur_and_blocking_chart_script(self):
         self.plugin_output()
@@ -327,6 +649,7 @@ class AccountManagementTest(unittest.TestCase):
         self.assertAlmostEqual(gemini["weekly_fraction"], 0.13724574, places=6)
         self.assertEqual(gemini["weekly_reset_iso"], reset_iso)
 
+        self.active.return_value = FIRST
         output_buf = io.StringIO()
         with patch.object(
             check_quota,
@@ -389,6 +712,7 @@ class AccountManagementTest(unittest.TestCase):
         self.assertEqual(gemini["weekly_reset_iso"], future_reset)
         self.assertNotEqual(gemini["weekly_reset"], "готов")
 
+        self.active.return_value = FIRST
         output_buf = io.StringIO()
         with patch.object(
             check_quota,
@@ -448,6 +772,7 @@ class AccountManagementTest(unittest.TestCase):
         self.assertFalse(gemini["has_weekly"])
         self.assertFalse(gemini.get("weekly_cached", False))
 
+        self.active.return_value = FIRST
         output_buf = io.StringIO()
         with patch.object(
             check_quota,
@@ -495,6 +820,11 @@ class AccountManagementTest(unittest.TestCase):
         self.assertEqual(saved[FIRST]["models"][0]["percentage"], 78)
         self.assertEqual(saved[FIRST]["models"][0]["weekly_percentage"], 94)
         self.assertEqual(saved[SECOND]["models"][0]["percentage"], 79)
+        self.assertIsNotNone(check_quota._parse_iso_utc(saved[FIRST].get("fetched_at")))
+        self.assertGreater(
+            check_quota._parse_iso_utc(saved[FIRST].get("next_poll_at")),
+            check_quota._parse_iso_utc(saved[FIRST].get("fetched_at")),
+        )
 
         with patch.object(check_quota, "query_local_quota_summary", side_effect=RuntimeError("LS busy")):
             check_quota.snapshot_active_account_cache()
