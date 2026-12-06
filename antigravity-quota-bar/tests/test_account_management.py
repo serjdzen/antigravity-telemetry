@@ -975,6 +975,388 @@ class AccountManagementTest(unittest.TestCase):
         merged_err = check_quota.merge_quota_results([fetched], [previous_only_claude])
         self.assertEqual(merged_err[0]["status"], "error")
 
+    def _pool_model(
+        self,
+        pool_id,
+        percentage=100,
+        weekly_percentage=100,
+        has_5h=True,
+        has_weekly=True,
+        weekly_reset_iso=None,
+        weekly_reset="готов",
+        weekly_cached=False,
+    ):
+        name = "Gemini" if pool_id == "gemini" else "Claude"
+        return {
+            "name": name,
+            "pool_id": pool_id,
+            "has_5h": has_5h,
+            "has_weekly": has_weekly,
+            "fraction": percentage / 100.0,
+            "percentage": percentage,
+            "reset": "4ч 59м" if has_5h else "2д 4ч",
+            "weekly_fraction": weekly_percentage / 100.0 if has_weekly else 1.0,
+            "weekly_percentage": weekly_percentage if has_weekly else 100,
+            "weekly_reset": weekly_reset if has_weekly else "готов",
+            "weekly_reset_iso": weekly_reset_iso,
+            "weekly_cached": weekly_cached,
+            "icon": "✨" if pool_id == "gemini" else "🤖",
+        }
+
+    def test_early_reset_on_active_account_triggers_background_catchup_and_resets_gemini_only(self):
+        self.active.return_value = FIRST
+        self.ide_running.return_value = True
+        now = datetime.now(timezone.utc)
+        future_weekly = (now + timedelta(days=4)).isoformat()
+        recent_poll = (now - timedelta(minutes=2)).isoformat()
+        distant_next_poll = (now + timedelta(minutes=55)).isoformat()
+
+        accounts = check_quota.load_accounts()
+        accounts.append({"email": THIRD})
+        check_quota.save_accounts(accounts)
+
+        cached_rows = [
+            {
+                "email": FIRST,
+                "status": "ok",
+                "poll_source": "local_ipc",
+                "fetched_at": recent_poll,
+                "next_poll_at": distant_next_poll,
+                "models": [
+                    self._pool_model("gemini", percentage=40, weekly_percentage=40, weekly_reset_iso=future_weekly, weekly_reset="4д"),
+                    self._pool_model("claude", percentage=50, weekly_percentage=50, weekly_reset_iso=future_weekly, weekly_reset="4д"),
+                ],
+            },
+            {
+                "email": SECOND,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "fetched_at": recent_poll,
+                "next_poll_at": distant_next_poll,
+                "models": [
+                    self._pool_model("gemini", percentage=100, weekly_percentage=53, weekly_reset_iso=future_weekly, weekly_reset="4д · кэш", weekly_cached=True),
+                    self._pool_model("claude", percentage=50, weekly_percentage=50, weekly_reset_iso=future_weekly, weekly_reset="4д"),
+                ],
+            },
+            {
+                "email": THIRD,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "fetched_at": recent_poll,
+                "next_poll_at": distant_next_poll,
+                "models": [
+                    self._pool_model("gemini", percentage=0, weekly_percentage=0, has_5h=False, weekly_reset_iso=future_weekly, weekly_reset="4д"),
+                    self._pool_model("claude", percentage=50, weekly_percentage=50, weekly_reset_iso=future_weekly, weekly_reset="4д"),
+                ],
+            },
+        ]
+        check_quota.save_quota_cache(cached_rows)
+
+        new_weekly = (now + timedelta(days=7)).isoformat()
+        fresh_by_email = {
+            FIRST.lower(): {
+                "email": FIRST,
+                "status": "ok",
+                "poll_source": "local_ipc",
+                "models": [
+                    self._pool_model("gemini", percentage=100, weekly_percentage=100, weekly_reset_iso=new_weekly, weekly_reset="6д 23ч"),
+                    self._pool_model("claude", percentage=50, weekly_percentage=50, weekly_reset_iso=future_weekly, weekly_reset="4д"),
+                ],
+            },
+            SECOND.lower(): {
+                "email": SECOND,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "models": [
+                    self._pool_model("gemini", percentage=100, has_weekly=False),
+                    self._pool_model("claude", percentage=50, weekly_percentage=50, weekly_reset_iso=future_weekly, weekly_reset="4д"),
+                ],
+            },
+            THIRD.lower(): {
+                "email": THIRD,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "models": [
+                    self._pool_model("gemini", percentage=100, has_weekly=False),
+                    self._pool_model("claude", percentage=50, weekly_percentage=50, weekly_reset_iso=future_weekly, weekly_reset="4д"),
+                ],
+            },
+        }
+
+        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda acc: fresh_by_email[acc["email"].lower()]) as fetch, \
+             patch.object(check_quota, "_stagger_manual_poll"):
+            view = check_quota.get_all_quotas_data(poll_mode="background")
+
+        polled_emails = {arg.args[0]["email"].lower() for arg in fetch.call_args_list}
+        self.assertEqual(polled_emails, {FIRST.lower(), SECOND.lower(), THIRD.lower()})
+
+        by_key = {row["email"].lower(): row for row in view}
+        for key in (SECOND.lower(), THIRD.lower()):
+            gemini = by_key[key]["models"][0]
+            claude = by_key[key]["models"][1]
+            self.assertTrue(gemini["has_weekly"])
+            self.assertEqual(gemini["weekly_percentage"], 100)
+            self.assertEqual(gemini["weekly_reset"], "готов")
+            self.assertIsNone(gemini["weekly_reset_iso"])
+            self.assertFalse(gemini["weekly_cached"])
+            self.assertEqual(claude["weekly_percentage"], 50)
+            self.assertEqual(claude["weekly_reset_iso"], future_weekly)
+
+        # Follow-up routine poll later must preserve synthetic 100% (готов) while 5h remains 100%.
+        merged_followup = check_quota.merge_quota_results(
+            [fresh_by_email[SECOND.lower()]],
+            check_quota.read_quota_cache(),
+        )
+        followup_gemini = merged_followup[0]["models"][0]
+        self.assertTrue(followup_gemini["has_weekly"])
+        self.assertEqual(followup_gemini["weekly_percentage"], 100)
+        self.assertEqual(followup_gemini["weekly_reset"], "готов")
+
+    def test_early_reset_does_not_overwrite_5h_below_100_or_cached_fallback(self):
+        now = datetime.now(timezone.utc)
+        future_weekly = (now + timedelta(days=4)).isoformat()
+        new_weekly = (now + timedelta(days=7)).isoformat()
+
+        previous = [
+            {
+                "email": FIRST,
+                "status": "ok",
+                "models": [self._pool_model("gemini", percentage=40, weekly_percentage=40, weekly_reset_iso=future_weekly)],
+            },
+            {
+                "email": SECOND,
+                "status": "ok",
+                "models": [self._pool_model("gemini", percentage=40, weekly_percentage=53, weekly_reset_iso=future_weekly, weekly_cached=True)],
+            },
+            {
+                "email": THIRD,
+                "status": "ok",
+                "models": [self._pool_model("gemini", percentage=40, weekly_percentage=25, weekly_reset_iso=future_weekly, weekly_cached=True)],
+            },
+        ]
+        results = [
+            {
+                "email": FIRST,
+                "status": "ok",
+                "models": [self._pool_model("gemini", percentage=100, weekly_percentage=100, weekly_reset_iso=new_weekly)],
+            },
+            {
+                "email": SECOND,
+                "status": "ok",
+                "models": [self._pool_model("gemini", percentage=40, has_weekly=False)],
+            },
+            {
+                "email": THIRD,
+                "status": "error",
+                "error_type": "network_error",
+                "error": "timeout",
+            },
+        ]
+
+        merged = check_quota.merge_quota_results(results, previous)
+        by_key = {row["email"].lower(): row for row in merged}
+
+        # SECOND still returned 5h=40% (< 100%), so 7d stays omitted rather than fabricated as 100%.
+        second_gemini = by_key[SECOND.lower()]["models"][0]
+        self.assertEqual(second_gemini["percentage"], 40)
+        self.assertFalse(second_gemini["has_weekly"])
+
+        # THIRD failed with network_error, so cached_fallback stays at pre-reset 25% untouched.
+        self.assertTrue(by_key[THIRD.lower()].get("cached_fallback"))
+        self.assertEqual(by_key[THIRD.lower()]["models"][0]["weekly_percentage"], 25)
+
+    def test_weekly_lockout_clearance_in_fetch_available_models_triggers_early_reset(self):
+        now = datetime.now(timezone.utc)
+        future_weekly = (now + timedelta(days=3)).isoformat()
+        previous = [
+            {
+                "email": SECOND,
+                "status": "ok",
+                "models": [
+                    self._pool_model("gemini", percentage=5, weekly_percentage=5, has_5h=False, has_weekly=True, weekly_reset_iso=future_weekly, weekly_reset="3д"),
+                ],
+            },
+            {
+                "email": THIRD,
+                "status": "ok",
+                "models": [
+                    self._pool_model("gemini", percentage=100, weekly_percentage=53, has_5h=True, has_weekly=True, weekly_reset_iso=future_weekly, weekly_reset="3д · кэш", weekly_cached=True),
+                ],
+            },
+        ]
+        results = [
+            {
+                "email": SECOND,
+                "status": "ok",
+                "models": [self._pool_model("gemini", percentage=100, has_5h=True, has_weekly=False)],
+            },
+            {
+                "email": THIRD,
+                "status": "ok",
+                "models": [self._pool_model("gemini", percentage=100, has_5h=True, has_weekly=False)],
+            },
+        ]
+
+        merged = check_quota.merge_quota_results(results, previous)
+        for row in merged:
+            gemini = row["models"][0]
+            self.assertTrue(gemini["has_weekly"])
+            self.assertEqual(gemini["weekly_percentage"], 100)
+            self.assertEqual(gemini["weekly_reset"], "готов")
+            self.assertIsNone(gemini["weekly_reset_iso"])
+            self.assertFalse(gemini["weekly_cached"])
+
+    def test_normal_5h_expiration_with_weekly_cached_does_not_trigger_global_reset(self):
+        self.active.return_value = FIRST
+        self.ide_running.return_value = True
+        now = datetime.now(timezone.utc)
+        future_weekly = (now + timedelta(days=4)).isoformat()
+        recent_poll = (now - timedelta(minutes=2)).isoformat()
+        distant_next_poll = (now + timedelta(minutes=55)).isoformat()
+
+        check_quota.save_quota_cache([
+            {
+                "email": FIRST,
+                "status": "ok",
+                "poll_source": "local_ipc",
+                "fetched_at": recent_poll,
+                "next_poll_at": distant_next_poll,
+                "models": [
+                    self._pool_model("gemini", percentage=60, weekly_percentage=53, weekly_reset_iso=future_weekly, weekly_reset="4д"),
+                ],
+            },
+            {
+                "email": SECOND,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "fetched_at": recent_poll,
+                "next_poll_at": distant_next_poll,
+                "models": [
+                    self._pool_model("gemini", percentage=80, weekly_percentage=53, weekly_reset_iso=future_weekly, weekly_reset="4д · кэш", weekly_cached=True),
+                ],
+            },
+        ])
+
+        fresh_first = {
+            "email": FIRST,
+            "status": "ok",
+            "poll_source": "local_ipc",
+            "models": [
+                self._pool_model("gemini", percentage=100, weekly_percentage=53, weekly_reset_iso=future_weekly, weekly_reset="4д"),
+            ],
+        }
+        with patch.object(check_quota, "fetch_account_quota", return_value=fresh_first) as fetch:
+            view = check_quota.get_all_quotas_data(poll_mode="background")
+
+        self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST])
+        by_key = {row["email"].lower(): row for row in view}
+        self.assertEqual(by_key[SECOND.lower()]["models"][0]["weekly_percentage"], 53)
+
+    def test_early_reset_preserves_newer_local_ipc_weekly_and_accepts_rounded_100_fraction(self):
+        now = datetime.now(timezone.utc)
+        old_weekly = (now + timedelta(days=2)).isoformat()
+        fresh_weekly = (now + timedelta(days=6, hours=20)).isoformat()
+        full_weekly = (now + timedelta(days=6, hours=23)).isoformat()
+        fourth = "fourth@example.com"
+
+        previous = [
+            {
+                "email": FIRST,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "fetched_at": (now - timedelta(hours=3)).isoformat(),
+                "models": [
+                    self._pool_model("gemini", percentage=5, weekly_percentage=5, has_5h=False, weekly_reset_iso=old_weekly, weekly_reset="2д"),
+                ],
+            },
+            {
+                "email": SECOND,
+                "status": "ok",
+                "poll_source": "local_ipc",
+                "fetched_at": (now - timedelta(minutes=10)).isoformat(),
+                "models": [
+                    self._pool_model("gemini", percentage=6, weekly_percentage=82, weekly_reset_iso=fresh_weekly, weekly_reset="6д 20ч"),
+                ],
+            },
+            {
+                "email": THIRD,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "fetched_at": (now - timedelta(hours=4)).isoformat(),
+                "models": [
+                    self._pool_model("gemini", percentage=0, weekly_percentage=0, has_5h=False, weekly_reset_iso=old_weekly, weekly_reset="2д"),
+                ],
+            },
+            {
+                "email": fourth,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "fetched_at": (now - timedelta(hours=3)).isoformat(),
+                "models": [
+                    self._pool_model("gemini", percentage=100, weekly_percentage=100, weekly_reset_iso=full_weekly, weekly_reset="6д 23ч"),
+                ],
+            },
+        ]
+
+        third_model = self._pool_model("gemini", percentage=100, has_weekly=False)
+        third_model["fraction"] = 0.99857694
+
+        results = [
+            {
+                "email": FIRST,
+                "status": "ok",
+                "poll_source": "local_ipc",
+                "models": [
+                    self._pool_model("gemini", percentage=100, weekly_percentage=100, weekly_reset_iso=full_weekly, weekly_reset="6д 23ч"),
+                ],
+            },
+            {
+                "email": SECOND,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "models": [
+                    self._pool_model("gemini", percentage=6, has_weekly=False),
+                ],
+            },
+            {
+                "email": THIRD,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "models": [third_model],
+            },
+            {
+                "email": fourth,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "models": [
+                    self._pool_model("gemini", percentage=100, has_weekly=False),
+                ],
+            },
+        ]
+
+        merged = check_quota.merge_quota_results(results, previous)
+        by_key = {row["email"].lower(): row for row in merged}
+
+        # SECOND already had newer local_ipc 7d after FIRST went stale -> preserved even at 5h=6%.
+        second_gemini = by_key[SECOND.lower()]["models"][0]
+        self.assertTrue(second_gemini["has_weekly"])
+        self.assertEqual(second_gemini["weekly_percentage"], 82)
+        self.assertEqual(second_gemini["weekly_reset_iso"], fresh_weekly)
+        self.assertTrue(second_gemini["weekly_cached"])
+
+        # THIRD rounded 0.99857694 -> 100% -> matches early reset -> 100% (готов).
+        third_gemini = by_key[THIRD.lower()]["models"][0]
+        self.assertTrue(third_gemini["has_weekly"])
+        self.assertEqual(third_gemini["weekly_percentage"], 100)
+        self.assertEqual(third_gemini["weekly_reset"], "готов")
+
+        # fourth already had weekly_percentage == 100 with live weekly_reset_iso -> preserved.
+        fourth_gemini = by_key[fourth]["models"][0]
+        self.assertTrue(fourth_gemini["has_weekly"])
+        self.assertEqual(fourth_gemini["weekly_percentage"], 100)
+        self.assertEqual(fourth_gemini["weekly_reset_iso"], full_weekly)
+        self.assertTrue(fourth_gemini["weekly_cached"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -91,6 +91,9 @@ ERROR_RETRY_TTL_SEC = 15 * 60
 MANUAL_STAGGER_MIN_SEC = 0.4
 MANUAL_STAGGER_MAX_SEC = 1.2
 MANUAL_MAX_WORKERS = 2
+EARLY_RESET_SKEW_SECONDS = 120
+FULL_QUOTA_FRACTION_THRESHOLD = 0.995
+TRACKED_POOL_IDS = ("gemini", "claude")
 
 
 def load_accounts(*, strict=False):
@@ -1038,6 +1041,94 @@ def _poll_account(account):
     return dict(result, fetched_at=now.isoformat(), next_poll_at=(now + timedelta(seconds=ttl)).isoformat())
 
 
+def _poll_inactive_batch(accounts_to_poll):
+    """Poll multiple accounts concurrently using manual stagger pacing."""
+    if not accounts_to_poll:
+        return []
+    with ThreadPoolExecutor(max_workers=MANUAL_MAX_WORKERS) as executor:
+        jobs = []
+        for account in accounts_to_poll:
+            if jobs:
+                _stagger_manual_poll()
+            jobs.append(executor.submit(_poll_account, account))
+        return [job.result() for job in jobs]
+
+
+def _is_full_five_hour_quota(model):
+    """Return True if a model snapshot reports 100% 5-hour quota."""
+    if not isinstance(model, dict) or model.get("percentage") != 100:
+        return False
+    frac = model.get("fraction")
+    return frac is None or frac >= FULL_QUOTA_FRACTION_THRESHOLD
+
+
+def _detect_row_early_reset_pools(fresh_row, cached_row, now_utc=None, skew_seconds=EARLY_RESET_SKEW_SECONDS):
+    """Detect quota pools reset ahead of their cached weekly schedule on one account."""
+    if (
+        not isinstance(fresh_row, dict)
+        or not isinstance(cached_row, dict)
+        or fresh_row.get("status") != "ok"
+        or fresh_row.get("cached_fallback")
+        or cached_row.get("status") != "ok"
+    ):
+        return set()
+    now_dt = now_utc or datetime.now(timezone.utc)
+    cached_by_pool = {
+        m.get("pool_id"): m for m in (cached_row.get("models") or [])
+        if isinstance(m, dict) and m.get("pool_id") in TRACKED_POOL_IDS
+    }
+    reset_pools = set()
+    for fresh_m in fresh_row.get("models") or []:
+        if not isinstance(fresh_m, dict):
+            continue
+        pool_id = fresh_m.get("pool_id")
+        if pool_id not in TRACKED_POOL_IDS:
+            continue
+        prev_m = cached_by_pool.get(pool_id)
+        if not prev_m or prev_m.get("has_weekly") is not True:
+            continue
+        prev_w_pct = prev_m.get("weekly_percentage")
+        prev_w_dt = _parse_iso_utc(prev_m.get("weekly_reset_iso"))
+        if prev_w_pct is None or prev_w_pct >= 100 or prev_w_dt is None:
+            continue
+        if (prev_w_dt - now_dt).total_seconds() <= skew_seconds:
+            continue
+        if fresh_m.get("has_weekly") is True:
+            if fresh_m.get("weekly_percentage") == 100:
+                reset_pools.add(pool_id)
+            continue
+        if (prev_m.get("has_5h") is False or prev_w_pct == 0) and _is_full_five_hour_quota(fresh_m):
+            reset_pools.add(pool_id)
+    return reset_pools
+
+
+def _detect_early_reset_cutoffs(results, prev_cache, now_utc=None):
+    """Map each early-reset pool ID to the latest pre-reset cache timestamp of its triggers."""
+    if not results or not prev_cache:
+        return {}
+    now_dt = now_utc or datetime.now(timezone.utc)
+    cutoffs = {}
+    for row in results:
+        if not isinstance(row, dict) or not row.get("email"):
+            continue
+        cached_row = prev_cache.get(email_key(row["email"]))
+        triggered = _detect_row_early_reset_pools(row, cached_row, now_utc=now_dt)
+        if not triggered:
+            continue
+        trigger_dt = _parse_iso_utc(cached_row.get("fetched_at")) if isinstance(cached_row, dict) else None
+        for pool_id in triggered:
+            if pool_id not in cutoffs:
+                cutoffs[pool_id] = trigger_dt
+            elif trigger_dt is not None and (cutoffs[pool_id] is None or trigger_dt > cutoffs[pool_id]):
+                cutoffs[pool_id] = trigger_dt
+    return cutoffs
+
+
+def _detect_global_early_reset_pools(results, prev_cache, now_utc=None):
+    """Aggregate early-reset pool IDs observed across freshly polled accounts."""
+    return set(_detect_early_reset_cutoffs(results, prev_cache, now_utc=now_utc))
+
+
 def get_all_quotas_data(force_refresh=False, poll_mode="background"):
     """Poll live quotas and use per-account schedules for background cloud requests."""
     manual = poll_mode == "manual"
@@ -1063,13 +1154,7 @@ def get_all_quotas_data(force_refresh=False, poll_mode="background"):
     ide_running = not manual and is_local_ide_running()
     results = [_poll_account(active)] if active and (manual or ide_running) else []
     if manual and inactive:
-        with ThreadPoolExecutor(max_workers=MANUAL_MAX_WORKERS) as executor:
-            jobs = []
-            for account in inactive:
-                if jobs:
-                    _stagger_manual_poll()
-                jobs.append(executor.submit(_poll_account, account))
-            results.extend(job.result() for job in jobs)
+        results.extend(_poll_inactive_batch(inactive))
     elif not manual:
         now_utc = datetime.now(timezone.utc)
         inactive_candidates = inactive if ide_running else registered.values()
@@ -1087,6 +1172,15 @@ def get_all_quotas_data(force_refresh=False, poll_mode="background"):
         ):
             results.append(_poll_account(due))
 
+        early_reset_pools = _detect_global_early_reset_pools(results, by_email)
+        if early_reset_pools:
+            polled_so_far = {email_key(row["email"]) for row in results}
+            catchup_accounts = [
+                acc for key, acc in registered.items() if key not in polled_so_far
+            ]
+            if catchup_accounts:
+                results.extend(_poll_inactive_batch(catchup_accounts))
+
     # A preferences change or OAuth replacement may have completed during the poll.
     with roster_lock(CONFIG_FILE):
         current = load_accounts()
@@ -1097,10 +1191,12 @@ def get_all_quotas_data(force_refresh=False, poll_mode="background"):
             if key in registered and _connection_id(account) == _connection_id(registered[key])
         }
         previous = read_quota_cache()
+        prev_cache = {email_key(row["email"]): row for row in previous if row.get("status") == "ok"}
         results = [row for row in results if email_key(row["email"]) in valid]
         polled_keys = {email_key(row["email"]) for row in results}
         timing = {email_key(row["email"]): (row["fetched_at"], row["next_poll_at"]) for row in results}
-        merged = merge_quota_results(results, previous)
+        early_reset_cutoffs = _detect_early_reset_cutoffs(results, prev_cache)
+        merged = merge_quota_results(results, previous, early_reset_pools=early_reset_cutoffs)
         for row in merged:
             row["fetched_at"], row["next_poll_at"] = timing[email_key(row["email"])]
         merged.extend(
@@ -1125,11 +1221,22 @@ def _parse_iso_utc(iso_time_str):
         return None
 
 
-def _carry_forward_weekly_quota(fresh_models, cached_models, now_utc=None):
+def _reset_weekly_quota_on_early_reset(model):
+    """Apply confirmed full 7-day readiness when an account matches a global early reset."""
+    model["has_weekly"] = True
+    model["weekly_fraction"] = 1.0
+    model["weekly_percentage"] = 100
+    model["weekly_reset"] = "готов"
+    model["weekly_reset_iso"] = None
+    model["weekly_cached"] = False
+
+
+def _carry_forward_weekly_quota(fresh_models, cached_models, now_utc=None, skip_pools=None):
     """Preserves valid cached 7-day quota when remote API omits the weekly bucket."""
     if not fresh_models or not cached_models:
         return
     now_dt = now_utc or datetime.now(timezone.utc)
+    skipped = set(skip_pools or ())
     cached_by_pool = {
         m.get("pool_id"): m for m in cached_models
         if isinstance(m, dict) and m.get("pool_id")
@@ -1137,10 +1244,22 @@ def _carry_forward_weekly_quota(fresh_models, cached_models, now_utc=None):
     for model in fresh_models:
         if not isinstance(model, dict) or model.get("has_weekly") is not False:
             continue
+        pool_id = model.get("pool_id")
+        if pool_id in skipped:
+            continue
         if (model.get("percentage") == 0 and "д" in str(model.get("reset", ""))) or "кулдаун" in str(model.get("weekly_reset", "")).lower():
             continue
-        prev_m = cached_by_pool.get(model.get("pool_id"))
+        prev_m = cached_by_pool.get(pool_id)
         if not prev_m or prev_m.get("has_weekly") is not True:
+            continue
+        # Preserve synthetic readiness created by an earlier global reset while 5h stays full.
+        if (
+            prev_m.get("weekly_reset_iso") is None
+            and prev_m.get("weekly_percentage") == 100
+            and prev_m.get("weekly_reset") == "готов"
+            and _is_full_five_hour_quota(model)
+        ):
+            _reset_weekly_quota_on_early_reset(model)
             continue
         w_iso = prev_m.get("weekly_reset_iso")
         reset_dt = _parse_iso_utc(w_iso)
@@ -1200,10 +1319,45 @@ def _restore_cached_account(res, cached_acc):
     }
 
 
-def merge_quota_results(results, previous):
+def _pools_to_skip_carry_forward(cached_acc, cutoffs, now_utc=None):
+    """Return early-reset pools whose cached weekly data on this account is actually stale."""
+    if not cutoffs:
+        return set()
+    if not isinstance(cached_acc, dict):
+        return set(cutoffs)
+    now_dt = now_utc or datetime.now(timezone.utc)
+    acc_fetched_dt = _parse_iso_utc(cached_acc.get("fetched_at"))
+    is_local_ipc = cached_acc.get("poll_source") == "local_ipc"
+    cached_by_pool = {
+        m.get("pool_id"): m for m in (cached_acc.get("models") or [])
+        if isinstance(m, dict) and m.get("pool_id")
+    }
+    skip = set()
+    for pool_id, cutoff_dt in cutoffs.items():
+        prev_m = cached_by_pool.get(pool_id)
+        if prev_m and prev_m.get("has_weekly") is True:
+            prev_w_dt = _parse_iso_utc(prev_m.get("weekly_reset_iso"))
+            if prev_m.get("weekly_percentage") == 100 and prev_w_dt is not None and prev_w_dt > now_dt:
+                continue
+        if is_local_ipc and cutoff_dt is not None and acc_fetched_dt is not None and acc_fetched_dt > cutoff_dt:
+            continue
+        skip.add(pool_id)
+    return skip
+
+
+def merge_quota_results(results, previous, early_reset_pools=None):
     prev_cache = {
         email_key(row["email"]): row for row in previous if row.get("status") == "ok"
     }
+    detected_cutoffs = _detect_early_reset_cutoffs(results, prev_cache)
+    if isinstance(early_reset_pools, dict):
+        cutoffs = dict(early_reset_pools)
+        cutoffs.update(detected_cutoffs)
+    elif early_reset_pools:
+        cutoffs = {pool_id: None for pool_id in early_reset_pools}
+        cutoffs.update(detected_cutoffs)
+    else:
+        cutoffs = detected_cutoffs
     # If an individual account hit a transient network error or active IDE account hit OAuth error,
     # gracefully fall back to its cached quota with live reset timers
     active_email = get_active_antigravity_account()
@@ -1229,8 +1383,23 @@ def merge_quota_results(results, previous):
 
         if "models" in res and isinstance(res["models"], list):
             res["models"] = _filter_active_models(res["models"])
-            if res.get("status") == "ok" and not res.get("cached_fallback") and cached_acc and cached_acc.get("models"):
-                _carry_forward_weekly_quota(res["models"], cached_acc.get("models"))
+            if res.get("status") == "ok" and not res.get("cached_fallback"):
+                account_skip_pools = _pools_to_skip_carry_forward(cached_acc, cutoffs)
+                if cached_acc and cached_acc.get("models"):
+                    _carry_forward_weekly_quota(
+                        res["models"],
+                        cached_acc.get("models"),
+                        skip_pools=account_skip_pools,
+                    )
+                if account_skip_pools:
+                    for model in res["models"]:
+                        if (
+                            isinstance(model, dict)
+                            and model.get("pool_id") in account_skip_pools
+                            and model.get("has_weekly") is False
+                            and _is_full_five_hour_quota(model)
+                        ):
+                            _reset_weekly_quota_on_early_reset(model)
 
     if not any(row.get("status") == "ok" for row in results):
         results = [
