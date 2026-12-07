@@ -88,6 +88,7 @@ BACKGROUND_INACTIVE_COOLDOWN_SEC = 5 * 60
 INACTIVE_POLL_MIN_TTL_SEC = 45 * 60
 INACTIVE_POLL_MAX_TTL_SEC = 75 * 60
 ERROR_RETRY_TTL_SEC = 15 * 60
+LOCAL_IPC_RETRY_TTL_SEC = 60
 MANUAL_STAGGER_MIN_SEC = 0.4
 MANUAL_STAGGER_MAX_SEC = 1.2
 MANUAL_MAX_WORKERS = 2
@@ -286,7 +287,7 @@ def account_view(rows, accounts):
     """Join the latest settings with quota data, keeping the roster authoritative and MRU-sorted."""
     quota_fields = (
         "status", "models", "error", "error_type", "cached_fallback", "transient_error",
-        "fetched_at", "next_poll_at", "poll_source",
+        "fetched_at", "next_poll_at", "poll_source", "local_ipc_missed",
     )
     by_email = {email_key(row["email"]): row for row in rows}
     active = email_key(get_active_antigravity_account() or "")
@@ -841,6 +842,8 @@ def fetch_account_quota(acc):
 
     # 1. Fallback / Standard query via Google Cloud Code API
     acc_data["poll_source"] = "cloud_api"
+    if is_active:
+        acc_data["local_ipc_missed"] = True
     if not rf_token:
         acc_data["status"] = "error"
         acc_data["error"] = "Отсутствует refresh token"
@@ -1024,7 +1027,12 @@ def _next_due_inactive(accounts, cached, now, *, preferred_key=None):
         next_poll = _parse_iso_utc(previous.get("next_poll_at"))
         if next_poll is None:
             retry = previous.get("status") == "error" or previous.get("cached_fallback")
-            ttl = ERROR_RETRY_TTL_SEC if retry else INACTIVE_POLL_MIN_TTL_SEC
+            if retry:
+                ttl = ERROR_RETRY_TTL_SEC
+            elif previous.get("local_ipc_missed"):
+                ttl = LOCAL_IPC_RETRY_TTL_SEC
+            else:
+                ttl = INACTIVE_POLL_MIN_TTL_SEC
             next_poll = fetched_at + timedelta(seconds=ttl)
         if next_poll <= now:
             due.append(((priority, fetched_at), account))
@@ -1034,10 +1042,12 @@ def _next_due_inactive(accounts, cached, now, *, preferred_key=None):
 def _poll_account(account):
     result = fetch_account_quota(account)
     now = datetime.now(timezone.utc)
-    ttl = (
-        random.randint(INACTIVE_POLL_MIN_TTL_SEC, INACTIVE_POLL_MAX_TTL_SEC)
-        if result.get("status") == "ok" else ERROR_RETRY_TTL_SEC
-    )
+    if result.get("status") != "ok":
+        ttl = ERROR_RETRY_TTL_SEC
+    elif result.get("local_ipc_missed"):
+        ttl = LOCAL_IPC_RETRY_TTL_SEC
+    else:
+        ttl = random.randint(INACTIVE_POLL_MIN_TTL_SEC, INACTIVE_POLL_MAX_TTL_SEC)
     return dict(result, fetched_at=now.isoformat(), next_poll_at=(now + timedelta(seconds=ttl)).isoformat())
 
 

@@ -1357,6 +1357,64 @@ class AccountManagementTest(unittest.TestCase):
         self.assertEqual(fourth_gemini["weekly_reset_iso"], full_weekly)
         self.assertTrue(fourth_gemini["weekly_cached"])
 
+    def test_active_local_ipc_miss_sets_short_retry_and_clears_on_recovery(self):
+        self.active.return_value = FIRST
+        self.ide_running.return_value = False
+        now = datetime.now(timezone.utc)
+        claude_only = {
+            "groups": [{
+                "displayName": "Claude and GPT models",
+                "buckets": [{"displayName": "Five Hour Limit Remaining", "remainingFraction": 1.0}],
+            }],
+        }
+        gemini_models = {
+            "models": {
+                "gemini-2.5-pro": {
+                    "quotaInfo": {
+                        "remainingFraction": 1.0,
+                        "resetTime": (now + timedelta(hours=5)).isoformat(),
+                    }
+                }
+            }
+        }
+        accounts = check_quota.load_accounts()
+        first_acc = next(row for row in accounts if row["email"] == FIRST)
+
+        with patch.object(check_quota, "query_local_quota_summary", return_value=None), \
+             patch.object(check_quota, "refresh_access_token", return_value=("tok-1", None, None, 3600)), \
+             patch.object(check_quota, "query_quota_summary", return_value=claude_only), \
+             patch.object(check_quota, "query_quota", return_value=gemini_models):
+            missed = check_quota._poll_account(first_acc)
+
+        self.assertEqual(missed["poll_source"], "cloud_api")
+        self.assertTrue(missed["local_ipc_missed"])
+        fetched_dt = datetime.fromisoformat(missed["fetched_at"])
+        next_dt = datetime.fromisoformat(missed["next_poll_at"])
+        self.assertEqual((next_dt - fetched_dt).total_seconds(), check_quota.LOCAL_IPC_RETRY_TTL_SEC)
+
+        # Even if background sees ide_running=False later, active account becomes due after 60s.
+        stale_miss = dict(
+            missed,
+            fetched_at=(now - timedelta(minutes=6)).isoformat(),
+            next_poll_at=(now - timedelta(minutes=5)).isoformat(),
+        )
+        second_fresh = dict(
+            quota(SECOND),
+            poll_source="cloud_api",
+            fetched_at=(now - timedelta(minutes=10)).isoformat(),
+            next_poll_at=(now + timedelta(minutes=45)).isoformat(),
+        )
+        check_quota.save_quota_cache([stale_miss, second_fresh])
+
+        recovered = dict(quota(FIRST), poll_source="local_ipc")
+        with patch.object(check_quota, "fetch_account_quota", return_value=recovered) as fetch:
+            view = check_quota.get_all_quotas_data(poll_mode="background")
+
+        self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST])
+        first_view = next(row for row in view if row["email"] == FIRST)
+        self.assertEqual(first_view["poll_source"], "local_ipc")
+        self.assertNotIn("local_ipc_missed", first_view)
+
 
 if __name__ == "__main__":
     unittest.main()
