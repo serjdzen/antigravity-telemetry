@@ -1415,6 +1415,126 @@ class AccountManagementTest(unittest.TestCase):
         self.assertEqual(first_view["poll_source"], "local_ipc")
         self.assertNotIn("local_ipc_missed", first_view)
 
+    def test_jio_rolling_99_to_100_without_5h_does_not_trigger_global_reset(self):
+        self.active.return_value = FIRST
+        self.ide_running.return_value = False
+        now = datetime.now(timezone.utc)
+        old_weekly = (now + timedelta(days=5)).isoformat()
+        rolled_weekly = (now + timedelta(days=7)).isoformat()
+        recent = (now - timedelta(minutes=10)).isoformat()
+        future_poll = (now + timedelta(minutes=45)).isoformat()
+        overdue_poll = (now - timedelta(minutes=5)).isoformat()
+
+        accounts = check_quota.load_accounts()
+        accounts.append({"email": THIRD})
+        check_quota.save_accounts(accounts)
+
+        check_quota.save_quota_cache([
+            {
+                "email": FIRST,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "fetched_at": recent,
+                "next_poll_at": future_poll,
+                "models": [self._pool_model("gemini", percentage=50, weekly_percentage=58, weekly_reset_iso=old_weekly, weekly_reset="5д · кэш", weekly_cached=True)],
+            },
+            {
+                "email": SECOND,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "fetched_at": (now - timedelta(hours=2)).isoformat(),
+                "next_poll_at": overdue_poll,
+                "models": [self._pool_model("gemini", percentage=100, weekly_percentage=99, weekly_reset_iso=old_weekly, weekly_reset="5д")],
+            },
+            {
+                "email": THIRD,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "fetched_at": recent,
+                "next_poll_at": future_poll,
+                "models": [self._pool_model("gemini", percentage=100, weekly_percentage=26, weekly_reset_iso=old_weekly, weekly_reset="5д · кэш", weekly_cached=True)],
+            },
+        ])
+
+        jio_rolled = {
+            "email": SECOND,
+            "status": "ok",
+            "poll_source": "cloud_api",
+            "models": [self._pool_model("gemini", percentage=100, weekly_percentage=100, has_5h=False, has_weekly=True, weekly_reset_iso=rolled_weekly, weekly_reset="6д 23ч")],
+        }
+        with patch.object(check_quota, "fetch_account_quota", return_value=jio_rolled) as fetch:
+            view = check_quota.get_all_quotas_data(poll_mode="background")
+
+        # Only due SECOND is polled; no catch-up poll happens and FIRST/THIRD preserve cached 7d.
+        self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [SECOND])
+        by_key = {row["email"].lower(): row for row in view}
+        self.assertEqual(by_key[FIRST.lower()]["models"][0]["weekly_percentage"], 58)
+        self.assertEqual(by_key[THIRD.lower()]["models"][0]["weekly_percentage"], 26)
+
+    def test_early_reset_vetoed_when_active_local_ipc_still_below_100_weekly(self):
+        self.active.return_value = FIRST
+        self.ide_running.return_value = True
+        now = datetime.now(timezone.utc)
+        old_weekly = (now + timedelta(days=5)).isoformat()
+        rolled_weekly = (now + timedelta(days=7)).isoformat()
+        recent = (now - timedelta(minutes=10)).isoformat()
+        future_poll = (now + timedelta(minutes=45)).isoformat()
+        overdue_poll = (now - timedelta(minutes=5)).isoformat()
+
+        accounts = check_quota.load_accounts()
+        accounts.append({"email": THIRD})
+        check_quota.save_accounts(accounts)
+
+        check_quota.save_quota_cache([
+            {
+                "email": FIRST,
+                "status": "ok",
+                "poll_source": "local_ipc",
+                "fetched_at": recent,
+                "next_poll_at": future_poll,
+                "models": [self._pool_model("gemini", percentage=50, weekly_percentage=59, weekly_reset_iso=old_weekly, weekly_reset="5д")],
+            },
+            {
+                "email": SECOND,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "fetched_at": (now - timedelta(hours=2)).isoformat(),
+                "next_poll_at": overdue_poll,
+                "models": [self._pool_model("gemini", percentage=70, weekly_percentage=70, weekly_reset_iso=old_weekly, weekly_reset="5д")],
+            },
+            {
+                "email": THIRD,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "fetched_at": recent,
+                "next_poll_at": future_poll,
+                "models": [self._pool_model("gemini", percentage=100, weekly_percentage=44, weekly_reset_iso=old_weekly, weekly_reset="5д · кэш", weekly_cached=True)],
+            },
+        ])
+
+        responses = {
+            FIRST.lower(): {
+                "email": FIRST,
+                "status": "ok",
+                "poll_source": "local_ipc",
+                "models": [self._pool_model("gemini", percentage=47, weekly_percentage=58, weekly_reset_iso=old_weekly, weekly_reset="5д")],
+            },
+            SECOND.lower(): {
+                "email": SECOND,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "models": [self._pool_model("gemini", percentage=100, weekly_percentage=100, has_5h=True, has_weekly=True, weekly_reset_iso=rolled_weekly, weekly_reset="6д 23ч")],
+            },
+        }
+        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda acc: responses[acc["email"].lower()]) as fetch:
+            view = check_quota.get_all_quotas_data(poll_mode="background")
+
+        # FIRST is actively at 58% weekly, so it vetoes SECOND's single-account 100% jump; THIRD is untouched.
+        self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST, SECOND])
+        by_key = {row["email"].lower(): row for row in view}
+        self.assertEqual(by_key[FIRST.lower()]["models"][0]["weekly_percentage"], 58)
+        self.assertEqual(by_key[THIRD.lower()]["models"][0]["weekly_percentage"], 44)
+
 
 if __name__ == "__main__":
     unittest.main()

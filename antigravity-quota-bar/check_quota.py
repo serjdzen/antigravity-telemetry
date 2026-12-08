@@ -93,6 +93,7 @@ MANUAL_STAGGER_MIN_SEC = 0.4
 MANUAL_STAGGER_MAX_SEC = 1.2
 MANUAL_MAX_WORKERS = 2
 EARLY_RESET_SKEW_SECONDS = 120
+EARLY_RESET_MAX_PREV_PCT = 95
 FULL_QUOTA_FRACTION_THRESHOLD = 0.995
 TRACKED_POOL_IDS = ("gemini", "claude")
 
@@ -1099,17 +1100,39 @@ def _detect_row_early_reset_pools(fresh_row, cached_row, now_utc=None, skew_seco
             continue
         prev_w_pct = prev_m.get("weekly_percentage")
         prev_w_dt = _parse_iso_utc(prev_m.get("weekly_reset_iso"))
-        if prev_w_pct is None or prev_w_pct >= 100 or prev_w_dt is None:
+        if prev_w_pct is None or prev_w_pct > EARLY_RESET_MAX_PREV_PCT or prev_w_dt is None:
             continue
         if (prev_w_dt - now_dt).total_seconds() <= skew_seconds:
             continue
         if fresh_m.get("has_weekly") is True:
-            if fresh_m.get("weekly_percentage") == 100:
+            if fresh_m.get("has_5h") is True and fresh_m.get("weekly_percentage") == 100:
                 reset_pools.add(pool_id)
             continue
         if (prev_m.get("has_5h") is False or prev_w_pct == 0) and _is_full_five_hour_quota(fresh_m):
             reset_pools.add(pool_id)
     return reset_pools
+
+
+def _refuted_early_reset_pools(results, now_utc=None, skew_seconds=EARLY_RESET_SKEW_SECONDS):
+    """Return pool IDs directly disproved by another fresh account still below 100% weekly."""
+    if not results:
+        return set()
+    now_dt = now_utc or datetime.now(timezone.utc)
+    refuted = set()
+    for row in results:
+        if not isinstance(row, dict) or row.get("status") != "ok" or row.get("cached_fallback"):
+            continue
+        for m in row.get("models") or []:
+            if not isinstance(m, dict):
+                continue
+            pool_id = m.get("pool_id")
+            if pool_id not in TRACKED_POOL_IDS or m.get("has_weekly") is not True:
+                continue
+            w_pct = m.get("weekly_percentage")
+            w_dt = _parse_iso_utc(m.get("weekly_reset_iso"))
+            if w_pct is not None and w_pct < 100 and w_dt is not None and (w_dt - now_dt).total_seconds() > skew_seconds:
+                refuted.add(pool_id)
+    return refuted
 
 
 def _detect_early_reset_cutoffs(results, prev_cache, now_utc=None):
@@ -1131,6 +1154,8 @@ def _detect_early_reset_cutoffs(results, prev_cache, now_utc=None):
                 cutoffs[pool_id] = trigger_dt
             elif trigger_dt is not None and (cutoffs[pool_id] is None or trigger_dt > cutoffs[pool_id]):
                 cutoffs[pool_id] = trigger_dt
+    for pool_id in _refuted_early_reset_pools(results, now_utc=now_dt):
+        cutoffs.pop(pool_id, None)
     return cutoffs
 
 
@@ -1368,6 +1393,8 @@ def merge_quota_results(results, previous, early_reset_pools=None):
         cutoffs.update(detected_cutoffs)
     else:
         cutoffs = detected_cutoffs
+    for pool_id in _refuted_early_reset_pools(results):
+        cutoffs.pop(pool_id, None)
     # If an individual account hit a transient network error or active IDE account hit OAuth error,
     # gracefully fall back to its cached quota with live reset timers
     active_email = get_active_antigravity_account()
