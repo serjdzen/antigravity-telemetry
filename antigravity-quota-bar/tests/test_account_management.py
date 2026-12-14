@@ -82,7 +82,7 @@ class AccountManagementTest(unittest.TestCase):
 
     def plugin_output(self):
         output = io.StringIO()
-        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda row: quota(
+        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda row, **_: quota(
             row["email"], 43 if row["email"] == FIRST else 79,
         )), contextlib.redirect_stdout(output):
             quota_bar.main()
@@ -262,7 +262,7 @@ class AccountManagementTest(unittest.TestCase):
         started = threading.Event()
         deleted = threading.Event()
 
-        def fetch(row):
+        def fetch(row, **_):
             if row["email"] == FIRST:
                 started.set()
                 if not deleted.wait(5):
@@ -313,17 +313,14 @@ class AccountManagementTest(unittest.TestCase):
                 self.assertNotIn("error_type", stale_view)
                 self.assertNotIn("transient_error", stale_view)
 
-    def test_background_prioritizes_pending_then_oldest_due_and_preserves_healthy_cache(self):
+    def test_background_polls_only_active_via_local_ipc_and_preserves_cached_inactive(self):
         self.active.return_value = FIRST
+        self.ide_running.return_value = True
         now = datetime.now(timezone.utc)
-        old_error = "old-error@example.com"
-        recent_error = "recent-error@example.com"
-        legacy_error = "legacy-error@example.com"
-        legacy_ok = "legacy-ok@example.com"
         overdue = "overdue@example.com"
         unregistered = "removed@example.com"
         accounts = check_quota.load_accounts()
-        accounts.extend({"email": email} for email in (THIRD, old_error, recent_error, overdue, legacy_error, legacy_ok))
+        accounts.extend({"email": email} for email in (THIRD, overdue))
         check_quota.save_accounts(accounts)
         healthy = quota(SECOND, 79)
         healthy.update(fetched_at=(now - timedelta(minutes=5)).isoformat(),
@@ -331,104 +328,54 @@ class AccountManagementTest(unittest.TestCase):
         healthy["models"][0].update(reset="старый отсчёт", reset_iso=(now + timedelta(hours=2)).isoformat())
         overdue_row = dict(quota(overdue), fetched_at=(now - timedelta(hours=1)).isoformat(),
                            next_poll_at=(now - timedelta(minutes=1)).isoformat())
-        recent_error_row = {"email": recent_error, "status": "error",
-                            "fetched_at": (now - timedelta(minutes=5)).isoformat()}
         check_quota.save_quota_cache([
-            quota(FIRST), healthy, overdue_row, recent_error_row,
-            {"email": old_error, "status": "error", "fetched_at": (now - timedelta(hours=2)).isoformat()},
-            {"email": legacy_error, "status": "error"}, quota(legacy_ok),
+            quota(FIRST), healthy, overdue_row,
             {"email": THIRD, "status": "pending"}, quota(unregistered),
         ])
-        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda row: quota(row["email"])) as fetch, \
-             patch.object(check_quota, "BACKGROUND_INACTIVE_COOLDOWN_SEC", 0, create=True):
-            for expected in (THIRD, legacy_error, legacy_ok, old_error, overdue):
-                view = check_quota.get_all_quotas_data(force_refresh=True)
-                self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST, expected])
-                fetch.reset_mock()
-            check_quota.get_all_quotas_data(force_refresh=True)
-            self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST])
+        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda row, **_: quota(row["email"])) as fetch:
+            view = check_quota.get_all_quotas_data(force_refresh=True)
+
+        self.assertEqual(len(fetch.call_args_list), 1)
+        self.assertEqual(fetch.call_args_list[0].args[0]["email"], FIRST)
+        self.assertEqual(fetch.call_args_list[0].kwargs.get("allow_cloud"), False)
+
         saved = {row["email"]: row for row in check_quota.read_quota_cache()}
         self.assertNotIn(unregistered, saved)
         self.assertEqual(saved[SECOND], healthy)
-        self.assertEqual(saved[recent_error], recent_error_row)
+        self.assertEqual(saved[overdue], overdue_row)
         shown = next(row for row in view if row["email"] == SECOND)
         self.assertEqual(shown["status"], "ok")
         self.assertFalse(shown.get("cached_fallback", False))
         self.assertNotEqual(shown["models"][0]["reset"], healthy["models"][0]["reset"])
         self.assertEqual(shown["next_poll_at"], healthy["next_poll_at"])
-        fetched_at = datetime.fromisoformat(saved[THIRD]["fetched_at"])
-        next_poll_at = datetime.fromisoformat(saved[THIRD]["next_poll_at"])
-        self.assertEqual(fetched_at.tzinfo, timezone.utc)
-        self.assertLessEqual(timedelta(minutes=45), next_poll_at - fetched_at)
-        self.assertLessEqual(next_poll_at - fetched_at, timedelta(minutes=75))
 
-    def test_background_refreshes_live_active_account_with_fresh_cache(self):
-        self.active.return_value = FIRST
-        now = datetime.now(timezone.utc)
-        next_poll = (now + timedelta(minutes=45)).isoformat()
-        check_quota.save_quota_cache([
-            dict(quota(email), fetched_at=now.isoformat(), next_poll_at=next_poll)
-            for email in (FIRST, SECOND)
-        ])
-        with patch.object(check_quota, "fetch_account_quota", return_value=quota(FIRST)) as fetch:
-            check_quota.get_all_quotas_data()
-        self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST])
-
-    def test_background_caches_last_active_when_ide_closed_and_prioritizes_it_when_due(self):
+    def test_background_makes_zero_polls_when_ide_closed(self):
         self.active.return_value = FIRST
         self.ide_running.return_value = False
         now = datetime.now(timezone.utc)
         active = dict(quota(FIRST), poll_source="local_ipc",
-                      fetched_at=(now - timedelta(hours=1)).isoformat(),
-                      next_poll_at=(now + timedelta(minutes=1)).isoformat())
+                      fetched_at=(now - timedelta(hours=2)).isoformat(),
+                      next_poll_at=(now - timedelta(minutes=5)).isoformat())
         inactive = dict(quota(SECOND), poll_source="cloud_api",
                         fetched_at=(now - timedelta(hours=2)).isoformat(),
-                        next_poll_at=active["next_poll_at"])
+                        next_poll_at=(now - timedelta(minutes=5)).isoformat())
         check_quota.save_quota_cache([active, inactive])
-        with patch.object(check_quota, "fetch_account_quota", return_value=quota(FIRST)) as fetch:
+        with patch.object(check_quota, "fetch_account_quota") as fetch:
             rows = check_quota.get_all_quotas_data(force_refresh=True)
-            fetch.assert_not_called()
-            self.assertEqual(rows[0]["next_poll_at"], active["next_poll_at"])
+        fetch.assert_not_called()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["email"], FIRST)
 
-            active["next_poll_at"] = inactive["next_poll_at"] = (now - timedelta(minutes=1)).isoformat()
-            check_quota.save_quota_cache([active, inactive])
-            check_quota.get_all_quotas_data()
-        self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST])
-
-    def test_background_cooldown_counts_cloud_polls_but_not_local_polls(self):
+    def test_background_local_ipc_miss_skips_cloud_fallback_and_keeps_cache(self):
         self.active.return_value = FIRST
-        accounts = check_quota.load_accounts()
-        accounts.append({"email": THIRD})
-        check_quota.save_accounts(accounts)
-        check_quota.save_quota_cache([])
-
-        def fetch_quota(account):
-            email = account["email"]
-            return dict(quota(email), poll_source="local_ipc" if email == FIRST else "cloud_api")
-
-        with patch.object(check_quota, "fetch_account_quota", side_effect=fetch_quota) as fetch:
-            rows = check_quota.get_all_quotas_data(force_refresh=True)
-            self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST, SECOND])
-            self.assertEqual([row.get("poll_source") for row in rows], ["local_ipc", "cloud_api", None])
-            fetch.reset_mock()
-
-            # The cloud poll was one tick ago. THIRD is still pending.
-            cached = check_quota.read_quota_cache()
-            for row in cached:
-                row["fetched_at"] = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
-            check_quota.save_quota_cache(cached)
-            check_quota.get_all_quotas_data(force_refresh=True)
-            self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST])
-            fetch.reset_mock()
-
-            # Age the cloud poll past the cooldown and keep the latest local poll.
-            cached = check_quota.read_quota_cache()
-            for row in cached:
-                if row["email"] == SECOND:
-                    row["fetched_at"] = (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat()
-            check_quota.save_quota_cache(cached)
-            check_quota.get_all_quotas_data(force_refresh=True)
-            self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST, THIRD])
+        self.ide_running.return_value = True
+        check_quota.save_quota_cache([quota(FIRST, 43), quota(SECOND, 79)])
+        with patch.object(check_quota, "query_local_quota_summary", return_value=None), \
+             patch.object(check_quota, "refresh_access_token", side_effect=AssertionError("Cloud OAuth should not run in background")):
+            rows = check_quota.get_all_quotas_data(poll_mode="background")
+        first_row = next(row for row in rows if row["email"] == FIRST)
+        self.assertEqual(first_row["status"], "ok")
+        self.assertEqual(first_row["models"][0]["percentage"], 43)
 
     def test_manual_poll_runs_active_first_and_staggers_inactive_accounts(self):
         self.active.return_value = SECOND
@@ -745,8 +692,9 @@ class AccountManagementTest(unittest.TestCase):
         with patch.object(
             check_quota,
             "fetch_account_quota",
-            side_effect=lambda row: quota(FIRST) if row["email"] == FIRST else fetched,
-        ), contextlib.redirect_stdout(output_buf):
+            side_effect=lambda row, **_: quota(FIRST) if row["email"] == FIRST else fetched,
+        ), patch.object(check_quota, "_stagger_manual_poll"), contextlib.redirect_stdout(output_buf):
+            check_quota.get_all_quotas_data(poll_mode="manual")
             quota_bar.main()
         output = output_buf.getvalue()
         self.assertIn(SECOND, output)
@@ -808,9 +756,10 @@ class AccountManagementTest(unittest.TestCase):
         with patch.object(
             check_quota,
             "fetch_account_quota",
-            side_effect=lambda row: quota(FIRST) if row["email"] == FIRST else fresh,
-        ), contextlib.redirect_stdout(output_buf):
+            side_effect=lambda row, **_: quota(FIRST) if row["email"] == FIRST else fresh,
+        ), patch.object(check_quota, "_stagger_manual_poll"), contextlib.redirect_stdout(output_buf):
             self.cache.write_text(json.dumps([quota(FIRST), previous]))
+            check_quota.get_all_quotas_data(poll_mode="manual")
             quota_bar.main()
         output = output_buf.getvalue()
         self.assertIn("94%", output)
@@ -868,8 +817,10 @@ class AccountManagementTest(unittest.TestCase):
         with patch.object(
             check_quota,
             "fetch_account_quota",
-            side_effect=lambda row: quota(FIRST) if row["email"] == FIRST else fresh_no_weekly,
-        ), contextlib.redirect_stdout(output_buf):
+            side_effect=lambda row, **_: quota(FIRST) if row["email"] == FIRST else fresh_no_weekly,
+        ), patch.object(check_quota, "_stagger_manual_poll"), contextlib.redirect_stdout(output_buf):
+            self.cache.write_text(json.dumps([quota(FIRST), previous]))
+            check_quota.get_all_quotas_data(poll_mode="manual")
             quota_bar.main()
         output = output_buf.getvalue()
         self.assertIn("нет данных", output)
@@ -1083,9 +1034,9 @@ class AccountManagementTest(unittest.TestCase):
             },
         }
 
-        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda acc: fresh_by_email[acc["email"].lower()]) as fetch, \
+        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda acc, **_: fresh_by_email[acc["email"].lower()]) as fetch, \
              patch.object(check_quota, "_stagger_manual_poll"):
-            view = check_quota.get_all_quotas_data(poll_mode="background")
+            view = check_quota.get_all_quotas_data(poll_mode="manual")
 
         polled_emails = {arg.args[0]["email"].lower() for arg in fetch.call_args_list}
         self.assertEqual(polled_emails, {FIRST.lower(), SECOND.lower(), THIRD.lower()})
@@ -1407,6 +1358,7 @@ class AccountManagementTest(unittest.TestCase):
         check_quota.save_quota_cache([stale_miss, second_fresh])
 
         recovered = dict(quota(FIRST), poll_source="local_ipc")
+        self.ide_running.return_value = True
         with patch.object(check_quota, "fetch_account_quota", return_value=recovered) as fetch:
             view = check_quota.get_all_quotas_data(poll_mode="background")
 
@@ -1456,17 +1408,31 @@ class AccountManagementTest(unittest.TestCase):
             },
         ])
 
-        jio_rolled = {
-            "email": SECOND,
-            "status": "ok",
-            "poll_source": "cloud_api",
-            "models": [self._pool_model("gemini", percentage=100, weekly_percentage=100, has_5h=False, has_weekly=True, weekly_reset_iso=rolled_weekly, weekly_reset="6д 23ч")],
+        responses = {
+            FIRST.lower(): {
+                "email": FIRST,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "models": [self._pool_model("gemini", percentage=50, has_weekly=False)],
+            },
+            SECOND.lower(): {
+                "email": SECOND,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "models": [self._pool_model("gemini", percentage=100, weekly_percentage=100, has_5h=False, has_weekly=True, weekly_reset_iso=rolled_weekly, weekly_reset="6д 23ч")],
+            },
+            THIRD.lower(): {
+                "email": THIRD,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "models": [self._pool_model("gemini", percentage=100, has_weekly=False)],
+            },
         }
-        with patch.object(check_quota, "fetch_account_quota", return_value=jio_rolled) as fetch:
-            view = check_quota.get_all_quotas_data(poll_mode="background")
+        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda acc, **_: responses[acc["email"].lower()]) as fetch, \
+             patch.object(check_quota, "_stagger_manual_poll"):
+            view = check_quota.get_all_quotas_data(poll_mode="manual")
 
-        # Only due SECOND is polled; no catch-up poll happens and FIRST/THIRD preserve cached 7d.
-        self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [SECOND])
+        self.assertEqual({arg.args[0]["email"].lower() for arg in fetch.call_args_list}, {FIRST.lower(), SECOND.lower(), THIRD.lower()})
         by_key = {row["email"].lower(): row for row in view}
         self.assertEqual(by_key[FIRST.lower()]["models"][0]["weekly_percentage"], 58)
         self.assertEqual(by_key[THIRD.lower()]["models"][0]["weekly_percentage"], 26)
@@ -1525,12 +1491,19 @@ class AccountManagementTest(unittest.TestCase):
                 "poll_source": "cloud_api",
                 "models": [self._pool_model("gemini", percentage=100, weekly_percentage=100, has_5h=True, has_weekly=True, weekly_reset_iso=rolled_weekly, weekly_reset="6д 23ч")],
             },
+            THIRD.lower(): {
+                "email": THIRD,
+                "status": "ok",
+                "poll_source": "cloud_api",
+                "models": [self._pool_model("gemini", percentage=100, has_weekly=False)],
+            },
         }
-        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda acc: responses[acc["email"].lower()]) as fetch:
-            view = check_quota.get_all_quotas_data(poll_mode="background")
+        with patch.object(check_quota, "fetch_account_quota", side_effect=lambda acc, **_: responses[acc["email"].lower()]) as fetch, \
+             patch.object(check_quota, "_stagger_manual_poll"):
+            view = check_quota.get_all_quotas_data(poll_mode="manual")
 
-        # FIRST is actively at 58% weekly, so it vetoes SECOND's single-account 100% jump; THIRD is untouched.
-        self.assertEqual([arg.args[0]["email"] for arg in fetch.call_args_list], [FIRST, SECOND])
+        # FIRST is actively at 58% weekly, so it vetoes SECOND's single-account 100% jump; THIRD keeps 44% weekly.
+        self.assertEqual({arg.args[0]["email"].lower() for arg in fetch.call_args_list}, {FIRST.lower(), SECOND.lower(), THIRD.lower()})
         by_key = {row["email"].lower(): row for row in view}
         self.assertEqual(by_key[FIRST.lower()]["models"][0]["weekly_percentage"], 58)
         self.assertEqual(by_key[THIRD.lower()]["models"][0]["weekly_percentage"], 44)

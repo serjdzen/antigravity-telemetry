@@ -870,7 +870,7 @@ def is_local_ide_running():
     return discover_local_language_server()[0] is not None
 
 
-def fetch_account_quota(acc):
+def fetch_account_quota(acc, allow_cloud=True):
     email = acc.get("email", "unknown")
     rf_token = acc.get("refresh_token")
     acc_data = {
@@ -893,6 +893,9 @@ def fetch_account_quota(acc):
                 acc_data["models"] = parsed_models
                 acc_data["poll_source"] = "local_ipc"
                 return acc_data
+
+    if not allow_cloud:
+        return None
 
     # 1. Fallback / Standard query via Google Cloud Code API
     acc_data["poll_source"] = "cloud_api"
@@ -1093,8 +1096,10 @@ def _next_due_inactive(accounts, cached, now, *, preferred_key=None):
     return min(due, key=lambda item: item[0])[1] if due else None
 
 
-def _poll_account(account):
-    result = fetch_account_quota(account)
+def _poll_account(account, allow_cloud=True):
+    result = fetch_account_quota(account) if allow_cloud else fetch_account_quota(account, allow_cloud=False)
+    if result is None:
+        return None
     now = datetime.now(timezone.utc)
     if result.get("status") != "ok":
         ttl = ERROR_RETRY_TTL_SEC
@@ -1218,7 +1223,7 @@ def _detect_global_early_reset_pools(results, prev_cache, now_utc=None):
 
 
 def get_all_quotas_data(force_refresh=False, poll_mode="background"):
-    """Poll live quotas and use per-account schedules for background cloud requests."""
+    """Poll active IDE quota via local IPC in background mode (0 cloud requests), or all accounts on manual refresh."""
     manual = poll_mode == "manual"
     with roster_lock(CONFIG_FILE):
         accounts = load_accounts()
@@ -1237,37 +1242,20 @@ def get_all_quotas_data(force_refresh=False, poll_mode="background"):
         eligible_cache = [row for row in cached if email_key(row["email"]) in registered]
         active = registered.get(active_key)
         inactive = [row for key, row in registered.items() if key != active_key]
-        by_email = {email_key(row["email"]): row for row in eligible_cache}
 
     ide_running = not manual and is_local_ide_running()
-    results = [_poll_account(active)] if active and (manual or ide_running) else []
-    if manual and inactive:
-        results.extend(_poll_inactive_batch(inactive))
-    elif not manual:
-        now_utc = datetime.now(timezone.utc)
-        inactive_candidates = inactive if ide_running else registered.values()
-        due = _next_due_inactive(
-            inactive_candidates, by_email, now_utc,
-            preferred_key=None if ide_running else active_key,
-        )
-        # Legacy rows have no source. Only the live account could have used IPC.
-        if due and not any(
-            (row.get("poll_source") != "local_ipc" if row.get("poll_source")
-             else not ide_running or key != active_key)
-            and (fetched_at := _parse_iso_utc(row.get("fetched_at"))) is not None
-            and (now_utc - fetched_at).total_seconds() < BACKGROUND_INACTIVE_COOLDOWN_SEC
-            for key, row in by_email.items()
-        ):
-            results.append(_poll_account(due))
-
-        early_reset_pools = _detect_global_early_reset_pools(results, by_email)
-        if early_reset_pools:
-            polled_so_far = {email_key(row["email"]) for row in results}
-            catchup_accounts = [
-                acc for key, acc in registered.items() if key not in polled_so_far
-            ]
-            if catchup_accounts:
-                results.extend(_poll_inactive_batch(catchup_accounts))
+    results = []
+    if manual:
+        if active:
+            polled_active = _poll_account(active, allow_cloud=True)
+            if polled_active is not None:
+                results.append(polled_active)
+        if inactive:
+            results.extend(_poll_inactive_batch(inactive))
+    elif active and ide_running:
+        polled_active = _poll_account(active, allow_cloud=False)
+        if polled_active is not None:
+            results.append(polled_active)
 
     # A preferences change or OAuth replacement may have completed during the poll.
     with roster_lock(CONFIG_FILE):
