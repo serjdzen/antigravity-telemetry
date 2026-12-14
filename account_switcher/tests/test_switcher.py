@@ -34,6 +34,7 @@ from account_switcher.keychain import (
     format_keychain_payload,
     get_mock_keychain_store,
     parse_keychain_payload,
+    set_mock_keychain_item,
     update_antigravity_keychain,
     update_generic_password,
 )
@@ -249,7 +250,7 @@ class TestTier1FeaturesInIsolation(BaseIsolatedTestCase):
         self.assertEqual(len(remaining), 0)
 
     def test_f08_macos_keychain_commit(self):
-        """Feature 8: macOS Keychain generic password commit for gemini/antigravity only."""
+        """Feature 8: macOS Keychain generic password commit for gemini/antigravity-unified."""
         results = update_antigravity_keychain(
             access_token="ya29.target_access",
             refresh_token="mock_target_refresh",
@@ -259,10 +260,11 @@ class TestTier1FeaturesInIsolation(BaseIsolatedTestCase):
         self.assertEqual(results, {"gemini": True})
 
         store = get_mock_keychain_store()
-        self.assertIn(("gemini", "antigravity"), store)
+        self.assertIn(("gemini", "antigravity-unified"), store)
         self.assertNotIn(("antigravity", "antigravity"), store)
 
-        parsed = parse_keychain_payload(store[("gemini", "antigravity")])
+        parsed = parse_keychain_payload(store[("gemini", "antigravity-unified")])
+        self.assertIs(parsed.get("unified"), True)
         self.assertEqual(parsed["id_token_email"], "target@example.com")
         self.assertEqual(parsed["token"]["access_token"], "ya29.target_access")
         self.assertEqual(len(parsed.get("writer_id", "")), 43)
@@ -295,8 +297,42 @@ class TestTier1FeaturesInIsolation(BaseIsolatedTestCase):
         self.assertEqual(len(captured_cmds), 1)
         cmd = captured_cmds[0]
         self.assertEqual(cmd[:6], ["/usr/bin/security", "add-generic-password", "-U", "-s", "gemini", "-a"])
-        self.assertEqual(cmd[6], "antigravity")
+        self.assertEqual(cmd[6], "antigravity-unified")
         self.assertNotIn("-A", cmd)
+
+    def test_f08c_keychain_reads_unified_first_with_legacy_fallback(self):
+        """Regression guard: KeychainManager prefers antigravity-unified and falls back to antigravity."""
+        legacy_payload = format_keychain_payload(
+            access_token="ya29.legacy_access",
+            refresh_token="mock_legacy_refresh",
+            email="legacy@example.com",
+            unified=False,
+        )
+        set_mock_keychain_item("gemini", "antigravity", legacy_payload)
+
+        km = KeychainManager(dry_run=True)
+        self.assertEqual(km.get_credentials()["id_token_email"], "legacy@example.com")
+
+        unified_payload = format_keychain_payload(
+            access_token="ya29.unified_access",
+            refresh_token="mock_unified_refresh",
+            email="unified@example.com",
+            unified=True,
+        )
+        set_mock_keychain_item("gemini", "antigravity-unified", unified_payload)
+        self.assertEqual(km.get_credentials()["id_token_email"], "unified@example.com")
+
+        res = update_antigravity_keychain(
+            access_token="ya29.target_access",
+            refresh_token="mock_target_refresh",
+            email="target@example.com",
+            dry_run=True,
+        )
+        self.assertEqual(res, {"gemini": True})
+
+        store = get_mock_keychain_store()
+        self.assertIn(("gemini", "antigravity-unified"), store)
+        self.assertEqual(km.get_credentials()["id_token_email"], "target@example.com")
 
     def test_f09_credential_scope_invalidation(self):
         """Feature 9: Credential Scope Invalidation unlinks credential-user-scope."""
@@ -808,6 +844,28 @@ class TestTier2BoundaryAndCornerCases(BaseIsolatedTestCase):
         )
         self.assertFalse(res.success)
         self.assertEqual(res.error, "missing_refresh_token")
+
+    def test_b03b_missing_unified_refresh_token_aborts_before_quit(self):
+        """Boundary B-03b: Account with only legacy refresh_token aborts in preflight without touching IDE/Keychain."""
+        legacy_only_file = self.test_root / "legacy_only.json"
+        legacy_only_file.write_text(
+            json.dumps([{"email": "legacy@example.com", "refresh_token": "mock_legacy_rt"}]),
+            encoding="utf-8",
+        )
+        set_mock_process_state(is_running=True)
+
+        res = switch_account(
+            target_email="legacy@example.com",
+            accounts_file=legacy_only_file,
+            interactive=True,
+            test_root=self.test_root,
+        )
+        self.assertFalse(res.success)
+        self.assertEqual(res.error, "missing_unified_refresh_token")
+        self.assertEqual(res.phase_reached, "preflight")
+        self.assertIn("--auth-unified", res.message)
+        self.assertEqual(get_mock_process_counters(), (0, 0))
+        self.assertEqual(get_mock_keychain_store(), {})
 
     def test_b04_dangling_symlink_singleton_lock(self):
         """Boundary B-04: Gracefully tolerates dangling Electron SingletonLock symlink."""

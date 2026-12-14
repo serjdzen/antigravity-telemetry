@@ -143,9 +143,24 @@ def create_isolated_environment(
         shutil.copy2(source_accounts, accounts_file)
     else:
         accounts_file.write_text(json.dumps([
-            {"email": "active@example.com", "refresh_token": "mock_rt_active", "added_at": "2026-10-01T10:00:00"},
-            {"email": "target@example.com", "refresh_token": "mock_rt_target", "added_at": "2026-10-01T11:00:00"},
-            {"email": "expired@example.com", "refresh_token": "mock_invalid_grant_token", "added_at": "2026-10-01T12:00:00"},
+            {
+                "email": "active@example.com",
+                "refresh_token": "mock_rt_active",
+                "unified_refresh_token": "mock_urt_active",
+                "added_at": "2026-10-01T10:00:00",
+            },
+            {
+                "email": "target@example.com",
+                "refresh_token": "mock_rt_target",
+                "unified_refresh_token": "mock_urt_target",
+                "added_at": "2026-10-01T11:00:00",
+            },
+            {
+                "email": "expired@example.com",
+                "refresh_token": "mock_invalid_grant_token",
+                "unified_refresh_token": "mock_invalid_grant_token",
+                "added_at": "2026-10-01T12:00:00",
+            },
         ], indent=2), encoding="utf-8")
 
     return {

@@ -17,7 +17,8 @@ from typing import Any, Dict, Optional, Tuple
 
 
 KEYCHAIN_SERVICE = "gemini"
-KEYCHAIN_ACCOUNT = "antigravity"
+KEYCHAIN_ACCOUNT = "antigravity-unified"
+KEYCHAIN_LEGACY_ACCOUNT = "antigravity"
 KEYCHAIN_TIMEOUT_SEC = 5
 
 
@@ -62,8 +63,9 @@ def format_keychain_payload(
     expires_in: int = 3599,
     expiry_iso: Optional[str] = None,
     writer_id: Optional[str] = None,
+    unified: bool = True,
 ) -> str:
-    """Formats credentials into the exact go-keyring-base64 JSON structure expected by Antigravity 2.0.
+    """Formats credentials into the exact go-keyring-base64 JSON structure expected by Antigravity 2.0+.
 
     Schema:
     go-keyring-base64:<Base64(JSON)>
@@ -77,6 +79,7 @@ def format_keychain_payload(
             "expires_in": 3599
         },
         "auth_method": "consumer",
+        "unified": true,
         "id_token_email": "target@gmail.com",
         "writer_id": "<43-char urlsafe id>"
     }
@@ -98,12 +101,14 @@ def format_keychain_payload(
         "expires_in": expires_in,
     }
 
-    payload_dict = {
+    payload_dict: Dict[str, Any] = {
         "token": token_obj,
         "auth_method": "consumer",
-        "id_token_email": email,
-        "writer_id": writer_id,
     }
+    if unified:
+        payload_dict["unified"] = True
+    payload_dict["id_token_email"] = email
+    payload_dict["writer_id"] = writer_id
 
     json_str = json.dumps(payload_dict, separators=(",", ":"))
     b64_str = base64.b64encode(json_str.encode("utf-8")).decode("ascii")
@@ -270,10 +275,10 @@ def update_antigravity_keychain(
     dry_run: bool = False,
     writer_id: Optional[str] = None,
 ) -> Dict[str, bool]:
-    """Updates Antigravity 2.0 credentials in Keychain (`service='gemini', account='antigravity'`).
+    """Updates Antigravity 2.40+ unified credentials in Keychain (`service='gemini', account='antigravity-unified'`).
 
-    Antigravity 2.0 no longer uses `service='antigravity'`; writing only to `gemini`
-    avoids creating stray Keychain entries with mismatched ACLs.
+    Antigravity 2.40.0 disables legacy fallback and requires the unified OAuth slot
+    with `"unified": true` under `service='gemini', account='antigravity-unified'`.
     """
     payload = format_keychain_payload(
         access_token=access_token,
@@ -281,6 +286,7 @@ def update_antigravity_keychain(
         email=email,
         expires_in=expires_in,
         writer_id=writer_id,
+        unified=True,
     )
 
     success = update_generic_password(
@@ -315,8 +321,23 @@ class KeychainManager:
             writer_id=writer_id,
         )
 
-    def get_credentials(self, service: str = KEYCHAIN_SERVICE) -> Optional[Dict[str, Any]]:
-        raw = find_generic_password(service=service, account=KEYCHAIN_ACCOUNT, dry_run=self.dry_run)
-        if not raw:
-            return None
-        return parse_keychain_payload(raw)
+    def get_credentials(
+        self,
+        service: str = KEYCHAIN_SERVICE,
+        account: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if account is not None:
+            raw = find_generic_password(service=service, account=account, dry_run=self.dry_run)
+            if not raw:
+                return None
+            return parse_keychain_payload(raw)
+
+        for candidate_account in (KEYCHAIN_ACCOUNT, KEYCHAIN_LEGACY_ACCOUNT):
+            raw = find_generic_password(
+                service=service,
+                account=candidate_account,
+                dry_run=self.dry_run,
+            )
+            if raw:
+                return parse_keychain_payload(raw)
+        return None

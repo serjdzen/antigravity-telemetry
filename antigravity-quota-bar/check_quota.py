@@ -59,13 +59,34 @@ def _get_default_credentials():
     cs = f"{s_parts[0]}-{s_parts[1]}{s_parts[2]}"
     return cid, cs
 
+
+def _get_unified_credentials():
+    c_parts = ["884354919052", "36trc1jjb3tguiac32ov6cod268c5blh", "apps.googleusercontent.com"]
+    cid = f"{c_parts[0]}-{c_parts[1]}.{c_parts[2]}"
+    s_parts = ["GOCSPX", "9YQWpF7RWDC0QTdj", "YxKMwR0ZtsX"]
+    cs = f"{s_parts[0]}-{s_parts[1]}-{s_parts[2]}"
+    return cid, cs
+
+
 _DEFAULT_CID, _DEFAULT_CS = _get_default_credentials()
+_DEFAULT_UNIFIED_CID, _DEFAULT_UNIFIED_CS = _get_unified_credentials()
 CLIENT_ID = os.environ.get("ANTIGRAVITY_CLIENT_ID") or _DEFAULT_CID
 CLIENT_SECRET = os.environ.get("ANTIGRAVITY_CLIENT_SECRET") or _DEFAULT_CS
+UNIFIED_CLIENT_ID = os.environ.get("ANTIGRAVITY_UNIFIED_CLIENT_ID") or _DEFAULT_UNIFIED_CID
+UNIFIED_CLIENT_SECRET = os.environ.get("ANTIGRAVITY_UNIFIED_CLIENT_SECRET") or _DEFAULT_UNIFIED_CS
 SCOPES = [
     "https://www.googleapis.com/auth/cloud-platform",
     "https://www.googleapis.com/auth/userinfo.email",
     "https://www.googleapis.com/auth/userinfo.profile",
+]
+UNIFIED_SCOPES = [
+    "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile",
+    "https://www.googleapis.com/auth/aicode",
+    "https://www.googleapis.com/auth/cclog",
+    "https://www.googleapis.com/auth/experimentsandconfigs",
+    "openid",
 ]
 REDIRECT_PORT = 51121
 REDIRECT_URI = f"http://localhost:{REDIRECT_PORT}/oauth-callback"
@@ -147,6 +168,38 @@ def register_account(email, refresh_token):
             account.update(refresh_token=refresh_token, updated_at=timestamp)
         invalidate_cached_access_token(email)
         save_accounts(accounts)
+
+
+def register_unified_token(email, unified_refresh_token):
+    if not email or not unified_refresh_token:
+        return False
+    with roster_lock(CONFIG_FILE):
+        accounts = load_accounts(strict=True)
+        account = next((row for row in accounts if email_key(row["email"]) == email_key(email)), None)
+        if account is None:
+            return False
+        if account.get("unified_refresh_token") == unified_refresh_token:
+            return True
+        account["unified_refresh_token"] = unified_refresh_token
+        account["unified_updated_at"] = datetime.now().isoformat()
+        save_accounts(accounts)
+        return True
+
+
+def capture_active_unified_token_from_keychain():
+    if sys.platform != "darwin" or account_switcher is None:
+        return False
+    try:
+        creds = account_switcher.KeychainManager(dry_run=False).get_credentials(account="antigravity-unified")
+        if not isinstance(creds, dict) or creds.get("unified") is not True:
+            return False
+        email = str(creds.get("id_token_email") or "").strip()
+        rt = str((creds.get("token") or {}).get("refresh_token") or "").strip()
+        if not email or not rt:
+            return False
+        return register_unified_token(email, rt)
+    except Exception:
+        return False
 
 
 def read_quota_cache():
@@ -1449,6 +1502,7 @@ def merge_quota_results(results, previous, early_reset_pools=None):
 
 def snapshot_active_account_cache():
     """Captures the active IDE account's local Language Server quotas into cache before switching."""
+    capture_active_unified_token_from_keychain()
     try:
         active_email = get_active_antigravity_account()
         active_key = email_key(active_email or "")
@@ -1687,6 +1741,63 @@ def add_account_flow():
 
     except Exception as e:
         print(f"❌ Ошибка: {e}")
+
+
+def auth_unified_flow():
+    OAuthCallbackHandler.auth_code = None
+    auth_params = {
+        "client_id": UNIFIED_CLIENT_ID,
+        "redirect_uri": REDIRECT_URI,
+        "response_type": "code",
+        "scope": " ".join(UNIFIED_SCOPES),
+        "access_type": "offline",
+        "prompt": "consent",
+    }
+    auth_url = f"https://accounts.google.com/o/oauth2/v2/auth?{urllib.parse.urlencode(auth_params)}"
+
+    print("\n🌐 Запуск unified-авторизации (Antigravity 2.40+) через браузер...")
+    print(f"Если браузер не открылся автоматически, перейдите по ссылке:\n{auth_url}\n")
+
+    server = HTTPServer(("localhost", REDIRECT_PORT), OAuthCallbackHandler)
+    webbrowser.open(auth_url)
+
+    print("⏳ Ожидание входа в аккаунт Google...")
+    while OAuthCallbackHandler.auth_code is None:
+        server.handle_request()
+
+    code = OAuthCallbackHandler.auth_code
+    server.server_close()
+
+    print("🔑 Получен код подтверждения, обмен на unified refresh token...")
+    token_url = "https://oauth2.googleapis.com/token"
+    payload = urllib.parse.urlencode({
+        "client_id": UNIFIED_CLIENT_ID,
+        "client_secret": UNIFIED_CLIENT_SECRET,
+        "code": code,
+        "grant_type": "authorization_code",
+        "redirect_uri": REDIRECT_URI,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(token_url, data=payload, method="POST")
+    req.add_header("Content-Type", "application/x-www-form-urlencoded")
+
+    try:
+        with urllib.request.urlopen(req) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            access_token = data.get("access_token")
+            refresh_token = data.get("refresh_token")
+
+            if not refresh_token:
+                print("⚠️ Google не вернул refresh_token. Повторите вход с prompt=consent.")
+                return
+
+            email = fetch_account_email(access_token)
+            if register_unified_token(email, refresh_token):
+                print(f"✨ Unified-токен для \033[92m{email}\033[0m успешно сохранен в {CONFIG_FILE}!")
+            else:
+                print(f"⚠️ Аккаунт {email} не найден в {CONFIG_FILE}. Сначала добавьте его через --add.")
+    except Exception as e:
+        print(f"❌ Ошибка unified-авторизации: {e}")
 
 
 # =========================================================================
@@ -4397,6 +4508,11 @@ def run_dashboard_server(open_browser=True):
 def main():
     parser = argparse.ArgumentParser(description="Antigravity Quota Checker & Account Switcher")
     parser.add_argument("--add", action="store_true", help="Add a new account via Google OAuth flow")
+    parser.add_argument(
+        "--auth-unified",
+        action="store_true",
+        help="Authorize unified OAuth token for Antigravity 2.40+ account switching",
+    )
     parser.add_argument("--list", action="store_true", help="List configured accounts")
     parser.add_argument("--json", action="store_true", help="Output all quota data in JSON format")
     parser.add_argument("--dashboard", action="store_true", help="Open Liquid Glass Dashboard in browser")
@@ -4416,11 +4532,16 @@ def main():
         add_account_flow()
         return
 
+    if args.auth_unified:
+        auth_unified_flow()
+        return
+
     if args.list:
         accounts = load_accounts()
         print(f"\n📋 Подключено аккаунтов: {len(accounts)}")
         for i, acc in enumerate(accounts, 1):
-            print(f"  {i}. {acc.get('email')} (добавлен: {acc.get('added_at', 'н/д')})")
+            switch_badge = "[switch: ✅]" if acc.get("unified_refresh_token") else "[switch: нужен --auth-unified]"
+            print(f"  {i}. {acc.get('email')} (добавлен: {acc.get('added_at', 'н/д')}) {switch_badge}")
         return
 
     if args.json:

@@ -1535,6 +1535,38 @@ class AccountManagementTest(unittest.TestCase):
         self.assertEqual(by_key[FIRST.lower()]["models"][0]["weekly_percentage"], 58)
         self.assertEqual(by_key[THIRD.lower()]["models"][0]["weekly_percentage"], 44)
 
+    def test_register_unified_token_preserves_legacy_fields_and_captures_from_keychain(self):
+        self.config.write_text(json.dumps([
+            {
+                "email": FIRST,
+                "refresh_token": "legacy-rt-1",
+                "note": "Pro",
+                "show_in_swiftbar": False,
+                "archived": True,
+            }
+        ]))
+        mock_creds = {
+            "unified": True,
+            "id_token_email": FIRST.upper(),
+            "token": {"refresh_token": "unified-rt-1"},
+        }
+        with patch.object(check_quota.sys, "platform", "darwin"), \
+             patch.object(check_quota.account_switcher, "KeychainManager") as km_cls:
+            km_cls.return_value.get_credentials.return_value = mock_creds
+            captured = check_quota.capture_active_unified_token_from_keychain()
+
+        self.assertTrue(captured)
+        km_cls.return_value.get_credentials.assert_called_once_with(account="antigravity-unified")
+        saved = check_quota.load_accounts()
+        self.assertEqual(len(saved), 1)
+        row = saved[0]
+        self.assertEqual(row["refresh_token"], "legacy-rt-1")
+        self.assertEqual(row["unified_refresh_token"], "unified-rt-1")
+        self.assertEqual(row["note"], "Pro")
+        self.assertIs(row["show_in_swiftbar"], False)
+        self.assertIs(row["archived"], True)
+        self.assertIn("unified_updated_at", row)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,13 +66,30 @@ def _get_default_credentials() -> Tuple[str, str]:
     return cid, cs
 
 
+def _get_unified_credentials() -> Tuple[str, str]:
+    """Assembles Antigravity 2.40+ unified Google OAuth client ID and secret."""
+    c_parts = ["884354919052", "36trc1jjb3tguiac32ov6cod268c5blh", "apps.googleusercontent.com"]
+    cid = f"{c_parts[0]}-{c_parts[1]}.{c_parts[2]}"
+    s_parts = ["GOCSPX", "9YQWpF7RWDC0QTdj", "YxKMwR0ZtsX"]
+    cs = f"{s_parts[0]}-{s_parts[1]}-{s_parts[2]}"
+    return cid, cs
+
+
 _DEFAULT_CLIENT_ID, _DEFAULT_CLIENT_SECRET = _get_default_credentials()
+_DEFAULT_UNIFIED_CLIENT_ID, _DEFAULT_UNIFIED_CLIENT_SECRET = _get_unified_credentials()
 
 
 def get_oauth_credentials() -> Tuple[str, str]:
     """Returns (client_id, client_secret) from environment or defaults."""
     cid = os.environ.get("ANTIGRAVITY_CLIENT_ID") or _DEFAULT_CLIENT_ID
     cs = os.environ.get("ANTIGRAVITY_CLIENT_SECRET") or _DEFAULT_CLIENT_SECRET
+    return cid, cs
+
+
+def get_unified_oauth_credentials() -> Tuple[str, str]:
+    """Returns unified (client_id, client_secret) from environment or defaults."""
+    cid = os.environ.get("ANTIGRAVITY_UNIFIED_CLIENT_ID") or _DEFAULT_UNIFIED_CLIENT_ID
+    cs = os.environ.get("ANTIGRAVITY_UNIFIED_CLIENT_SECRET") or _DEFAULT_UNIFIED_CLIENT_SECRET
     return cid, cs
 
 
@@ -305,9 +322,10 @@ def switch_account(
         )
 
     matched_email = target_acc.get("email", target_email).strip()
-    refresh_token = target_acc.get("refresh_token", "").strip()
+    legacy_refresh_token = str(target_acc.get("refresh_token") or "").strip()
+    unified_refresh_token = str(target_acc.get("unified_refresh_token") or "").strip()
 
-    if not refresh_token:
+    if not unified_refresh_token and not legacy_refresh_token:
         return SwitchResult(
             success=False,
             email=matched_email,
@@ -315,6 +333,19 @@ def switch_account(
             dry_run=effective_dry_run,
             phase_reached="preflight",
             error="missing_refresh_token",
+        )
+
+    if not unified_refresh_token:
+        return SwitchResult(
+            success=False,
+            email=matched_email,
+            message=(
+                f"Для '{matched_email}' не сохранён unified-токен Antigravity 2.40+. "
+                "Выполните: python3 antigravity-quota-bar/check_quota.py --auth-unified"
+            ),
+            dry_run=effective_dry_run,
+            phase_reached="preflight",
+            error="missing_unified_refresh_token",
         )
 
     # Interactive Confirmation Dialog (if requested)
@@ -336,8 +367,11 @@ def switch_account(
     # --------------------------------------------------------------------------
     # Phase 1: Pre-flight Google OAuth Token Validation
     # --------------------------------------------------------------------------
+    u_cid, u_cs = get_unified_oauth_credentials()
     access_token, expires_in, oauth_err = refresh_google_oauth_token(
-        refresh_token=refresh_token,
+        refresh_token=unified_refresh_token,
+        client_id=u_cid,
+        client_secret=u_cs,
         retries=1,
         dry_run=simulation_mode,
     )
@@ -395,13 +429,13 @@ def switch_account(
         storage_res = storage_mgr.commit_all(
             email=matched_email,
             access_token=access_token,
-            refresh_token=refresh_token,
+            refresh_token=unified_refresh_token,
             expires_in=expires_in_sec,
         )
 
         keychain_res = update_antigravity_keychain(
             access_token=access_token,
-            refresh_token=refresh_token,
+            refresh_token=unified_refresh_token,
             email=matched_email,
             expires_in=expires_in_sec,
             dry_run=simulation_mode,
