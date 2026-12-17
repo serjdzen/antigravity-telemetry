@@ -892,6 +892,12 @@ def fetch_account_quota(acc, allow_cloud=True):
             if parsed_models:
                 acc_data["models"] = parsed_models
                 acc_data["poll_source"] = "local_ipc"
+                if any(m.get("pool_id") == "gemini" for m in parsed_models):
+                    return acc_data
+                acc_data["status"] = "error"
+                acc_data["error"] = "Локальный сервер не вернул пул Gemini"
+                acc_data["error_type"] = "network_error"
+                acc_data["missing_pools"] = ["gemini"]
                 return acc_data
 
     if not allow_cloud:
@@ -1253,6 +1259,8 @@ def get_all_quotas_data(force_refresh=False, poll_mode="background"):
         if inactive:
             results.extend(_poll_inactive_batch(inactive))
     elif active and ide_running:
+        if not active.get("unified_refresh_token"):
+            capture_active_unified_token_from_keychain()
         polled_active = _poll_account(active, allow_cloud=False)
         if polled_active is not None:
             results.append(polled_active)
@@ -1500,7 +1508,7 @@ def snapshot_active_account_cache():
         if not local_groups:
             return False
         parsed_models = _filter_active_models(parse_quota_groups(local_groups))
-        if not parsed_models:
+        if not parsed_models or not any(m.get("pool_id") == "gemini" for m in parsed_models):
             return False
 
         with roster_lock(CONFIG_FILE):
@@ -2854,6 +2862,7 @@ HTML_DASHBOARD_TEMPLATE = """
   <dialog id="switch-modal" aria-labelledby="switch-modal-title">
     <h2 id="switch-modal-title">Переключение аккаунта</h2>
     <p>Переключить активный аккаунт Antigravity на <span class="modal-email" id="switch-modal-email"></span>? Antigravity будет безопасно перезапущен.</p>
+    <p id="switch-modal-warning" style="display:none; color:#fbbf24; font-weight:600; margin-top:-8px;"></p>
     <div class="modal-actions">
       <button type="button" class="btn btn-secondary" id="switch-modal-cancel" onclick="closeSwitchModal()" autofocus>Отмена</button>
       <button type="button" class="btn btn-primary" id="switch-modal-confirm" onclick="confirmSwitchAccount()">Переключить</button>
@@ -3244,22 +3253,45 @@ HTML_DASHBOARD_TEMPLATE = """
       if (switchBtn) {
         switchBtn.addEventListener('click', () => {
           if (isFetching || isManaging || document.querySelector('.note-editor:not([hidden])')) return;
-          openSwitchModal(account.email);
+          openSwitchModal(account.email, account);
         });
       }
     }
 
     let pendingSwitchEmail = null;
 
-    function openSwitchModal(email) {
+    function getSwitchQuotaWarning(account) {
+      if (!account || !Array.isArray(account.models)) return '';
+      const gemini = account.models.find(m => m && m.pool_id === 'gemini');
+      if (!gemini) return '';
+      const has5h = gemini.has_5h !== false;
+      const hasWeekly = gemini.has_weekly !== false;
+      const pct5h = has5h ? Number(gemini.percentage ?? 100) : 100;
+      const pct7d = hasWeekly ? Number(gemini.weekly_percentage ?? 100) : 100;
+      if ((has5h && pct5h === 0) || (hasWeekly && pct7d <= 5)) {
+        const p5 = has5h ? `5ч ${pct5h}% (${gemini.reset || 'готов'})` : '';
+        const p7 = hasWeekly ? `7дн ${pct7d}% (${gemini.weekly_reset || 'готов'})` : '';
+        const details = [p5, p7].filter(Boolean).join(' · ');
+        return `⚠️ Низкий остаток Gemini${details ? ': ' + details : ''}`;
+      }
+      return '';
+    }
+
+    function openSwitchModal(email, account = null) {
       if (!canManageAccounts || isManaging) return;
       const modal = document.getElementById('switch-modal');
       const emailEl = document.getElementById('switch-modal-email');
+      const warningEl = document.getElementById('switch-modal-warning');
       const confirmBtn = document.getElementById('switch-modal-confirm');
       const cancelBtn = document.getElementById('switch-modal-cancel');
       if (!modal || !emailEl) return;
       pendingSwitchEmail = email;
       emailEl.textContent = email;
+      if (warningEl) {
+        const warningText = getSwitchQuotaWarning(account);
+        warningEl.textContent = warningText;
+        warningEl.style.display = warningText ? 'block' : 'none';
+      }
       if (confirmBtn) {
         confirmBtn.disabled = false;
         confirmBtn.textContent = 'Переключить';
@@ -4493,6 +4525,35 @@ def run_dashboard_server(open_browser=True):
         server.server_close()
 
 
+def format_switch_quota_warning(target_email):
+    """Returns a warning summary when the cached Gemini quota for target_email is exhausted/low."""
+    key = email_key(target_email or "")
+    if not key:
+        return ""
+    for row in read_quota_cache():
+        if email_key(row.get("email", "")) != key:
+            continue
+        if row.get("status") != "ok":
+            return ""
+        g_m = next((m for m in (row.get("models") or []) if isinstance(m, dict) and m.get("pool_id") == "gemini"), None)
+        if not g_m:
+            return ""
+        recalc = recalculate_cached_model(g_m)
+        has_5h = recalc.get("has_5h", True)
+        has_weekly = recalc.get("has_weekly") is not False
+        pct_5h = recalc.get("percentage", 100)
+        pct_7d = recalc.get("weekly_percentage", 100)
+        if (has_5h and pct_5h == 0) or (has_weekly and pct_7d <= 5):
+            parts = []
+            if has_5h:
+                parts.append(f"5ч {pct_5h}% ({recalc.get('reset', 'готов')})")
+            if has_weekly:
+                parts.append(f"7дн {pct_7d}% ({recalc.get('weekly_reset', 'готов')})")
+            return f"⚠️ Низкий остаток Gemini: {' · '.join(parts)}" if parts else "⚠️ Низкий остаток Gemini"
+        return ""
+    return ""
+
+
 def main():
     parser = argparse.ArgumentParser(description="Antigravity Quota Checker & Account Switcher")
     parser.add_argument("--add", action="store_true", help="Add a new account via Google OAuth flow")
@@ -4506,6 +4567,11 @@ def main():
     parser.add_argument("--dashboard", action="store_true", help="Open Liquid Glass Dashboard in browser")
     parser.add_argument("--server", action="store_true", help="Run background HTTP server")
     parser.add_argument("--no-open", action="store_true", help="Do not open browser when starting server")
+    parser.add_argument(
+        "--refresh-cloud",
+        action="store_true",
+        help="Refresh all non-archived accounts via Cloud API and rebuild static dashboard",
+    )
     parser.add_argument("--switch", metavar="EMAIL", help="Perform account switch to target email or index")
     parser.add_argument(
         "--switch-interactive",
@@ -4557,6 +4623,11 @@ def main():
         run_dashboard_server(open_browser=not args.no_open)
         return
 
+    if args.refresh_cloud:
+        get_all_quotas_data(force_refresh=True, poll_mode="manual")
+        generate_static_dashboard()
+        return
+
     if args.switch or args.switch_interactive:
         if account_switcher is None:
             print("❌ Модуль account_switcher недоступен.")
@@ -4571,13 +4642,17 @@ def main():
         print(f"🔄 Выполняется переключение на аккаунт: {target}{mode_note}...")
         if not is_sim and test_root_path is None:
             snapshot_active_account_cache()
-        res = account_switcher.switch_account(
+        quota_warning = format_switch_quota_warning(str(target)) if (interactive and test_root_path is None) else ""
+        switch_kwargs = dict(
             target_email=str(target),
             dry_run=dry_run,
             force=bool(args.force),
             interactive=interactive,
             test_root=test_root_path,
         )
+        if quota_warning:
+            switch_kwargs["quota_summary"] = quota_warning
+        res = account_switcher.switch_account(**switch_kwargs)
         if not res.success and interactive and res.error == "streaming_active" and not args.force:
             override_fn = getattr(account_switcher, "show_mac_streaming_override_dialog", None)
             if callable(override_fn) and override_fn(str(target), dry_run=dry_run):

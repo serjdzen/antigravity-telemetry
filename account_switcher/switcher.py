@@ -276,6 +276,7 @@ def switch_account(
     force: bool = False,
     interactive: bool = False,
     test_root: Optional[Path] = None,
+    quota_summary: str = "",
 ) -> SwitchResult:
     """Executes native account switch across 4 sequential phases:
 
@@ -352,6 +353,7 @@ def switch_account(
     if interactive:
         confirmed = show_mac_confirmation_dialog(
             email=matched_email,
+            quota_summary=quota_summary,
             dry_run=simulation_mode,
         )
         if not confirmed:

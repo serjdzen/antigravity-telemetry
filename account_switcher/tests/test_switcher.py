@@ -556,6 +556,22 @@ class TestTier1FeaturesInIsolation(BaseIsolatedTestCase):
         self.assertNotIn("with icon", script_arg)
         self.assertNotIn("IDE", script_arg)
 
+        with patch("account_switcher.switcher.show_mac_confirmation_dialog", return_value=False) as mock_dlg:
+            res = switch_account(
+                target_email="target@example.com",
+                accounts_file=self.env["accounts_file"],
+                interactive=True,
+                test_root=self.test_root,
+                quota_summary="⚠️ Низкий остаток Gemini",
+            )
+        self.assertFalse(res.success)
+        self.assertEqual(res.error, "user_cancelled")
+        mock_dlg.assert_called_once_with(
+            email="target@example.com",
+            quota_summary="⚠️ Низкий остаток Gemini",
+            dry_run=True,
+        )
+
     def test_f17_swiftbar_active_account_badge_and_alert(self):
         """Feature 17: SwiftBar Active Account Badge and current user detection."""
         active = get_active_account(test_root=self.test_root)

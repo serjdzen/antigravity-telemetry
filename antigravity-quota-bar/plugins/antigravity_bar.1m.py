@@ -217,6 +217,7 @@ def main():
 
     # Actions
     print("🔄 Обновить сейчас | refresh=true")
+    print(f"☁️ Обновить все (облако) | bash=\"{py_bin}\" param1=\"{add_script}\" param2=\"--refresh-cloud\" terminal=false refresh=true")
     print(f"➕ Добавить аккаунт... | bash=\"{py_bin}\" param1=\"{add_script}\" param2=\"--add\" terminal=true")
     print(f"🌐 Открыть Liquid Glass Dashboard | bash=\"{py_bin}\" param1=\"{add_script}\" param2=\"--dashboard\" terminal=false")
 

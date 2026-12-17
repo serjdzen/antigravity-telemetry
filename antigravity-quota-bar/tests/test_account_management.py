@@ -1540,6 +1540,99 @@ class AccountManagementTest(unittest.TestCase):
         self.assertIs(row["archived"], True)
         self.assertIn("unified_updated_at", row)
 
+    def test_local_ipc_partial_claude_only_preserves_cached_gemini_in_swiftbar(self):
+        self.active.return_value = FIRST
+        self.ide_running.return_value = True
+        now = datetime.now(timezone.utc)
+        future_5h = (now + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+        future_7d = (now + timedelta(days=4)).isoformat().replace("+00:00", "Z")
+        cached_gemini = self._pool_model("gemini", percentage=57, weekly_percentage=89, weekly_reset="4д", weekly_reset_iso=future_7d)
+        cached_gemini.update(reset="2ч", reset_iso=future_5h)
+        cached_first = {
+            "email": FIRST,
+            "status": "ok",
+            "poll_source": "local_ipc",
+            "fetched_at": (now - timedelta(minutes=5)).isoformat(),
+            "models": [
+                cached_gemini,
+                self._pool_model("claude", percentage=100, weekly_percentage=100),
+            ],
+        }
+        check_quota.save_quota_cache([cached_first, quota(SECOND, 79)])
+        claude_only_ls = [{
+            "displayName": "Claude and GPT models",
+            "buckets": [
+                {"bucketId": "3p-5h", "displayName": "Five Hour Limit Remaining", "remainingFraction": 0.9},
+                {"bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining", "remainingFraction": 0.9},
+            ],
+        }]
+
+        with patch.object(check_quota, "query_local_quota_summary", return_value=claude_only_ls):
+            self.assertFalse(check_quota.snapshot_active_account_cache())
+            rows = check_quota.get_all_quotas_data(poll_mode="background")
+
+        first_row = next(r for r in rows if r["email"] == FIRST)
+        self.assertEqual(first_row["status"], "ok")
+        self.assertTrue(first_row.get("cached_fallback"))
+        self.assertEqual([m["pool_id"] for m in first_row["models"]], ["gemini", "claude"])
+        self.assertEqual(first_row["models"][0]["percentage"], 57)
+        self.assertEqual(first_row["models"][0]["weekly_percentage"], 89)
+        self.assertEqual(first_row["models"][1]["percentage"], 90)
+
+    def test_background_auto_captures_unified_token_only_when_missing(self):
+        self.active.return_value = FIRST
+        self.ide_running.return_value = True
+        with patch.object(check_quota, "fetch_account_quota", return_value=quota(FIRST)), \
+             patch.object(check_quota, "capture_active_unified_token_from_keychain", return_value=True) as capture:
+            check_quota.get_all_quotas_data(poll_mode="background")
+        capture.assert_called_once()
+
+        accounts = check_quota.load_accounts()
+        accounts[0]["unified_refresh_token"] = "already-present"
+        check_quota.save_accounts(accounts)
+        with patch.object(check_quota, "fetch_account_quota", return_value=quota(FIRST)), \
+             patch.object(check_quota, "capture_active_unified_token_from_keychain") as capture2:
+            check_quota.get_all_quotas_data(poll_mode="background")
+        capture2.assert_not_called()
+
+    def test_swiftbar_includes_cloud_refresh_action_and_format_switch_quota_warning(self):
+        output = self.plugin_output()
+        self.assertIn("☁️ Обновить все (облако)", output)
+        self.assertIn("--refresh-cloud", output)
+
+        with patch.object(check_quota, "get_all_quotas_data", return_value=[]) as poll, \
+             patch.object(check_quota, "generate_static_dashboard") as gen_dash, \
+             patch.object(sys, "argv", ["check_quota.py", "--refresh-cloud"]):
+            check_quota.main()
+        poll.assert_called_once_with(force_refresh=True, poll_mode="manual")
+        gen_dash.assert_called_once()
+
+        now = datetime.now(timezone.utc)
+        future_5h = (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        future_7d = (now + timedelta(days=2)).isoformat().replace("+00:00", "Z")
+        past_5h = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        m_low = self._pool_model("gemini", percentage=74, weekly_percentage=3, weekly_reset="2д", weekly_reset_iso=future_7d)
+        m_low.update(reset="1ч", reset_iso=future_5h)
+        m_expired = self._pool_model("gemini", percentage=0, weekly_percentage=80, weekly_reset="2д", weekly_reset_iso=future_7d)
+        m_expired.update(reset="1ч", reset_iso=past_5h)
+        check_quota.save_quota_cache([
+            {
+                "email": SECOND,
+                "status": "ok",
+                "models": [m_low],
+            },
+            {
+                "email": THIRD,
+                "status": "ok",
+                "models": [m_expired],
+            },
+        ])
+        warn_low = check_quota.format_switch_quota_warning(SECOND)
+        self.assertIn("⚠️ Низкий остаток Gemini", warn_low)
+        self.assertIn("7дн 3%", warn_low)
+        # Expired 5h window recalculates to 100% -> no false warning
+        self.assertEqual(check_quota.format_switch_quota_warning(THIRD), "")
+
 
 if __name__ == "__main__":
     unittest.main()
